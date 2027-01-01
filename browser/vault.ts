@@ -1,4 +1,4 @@
-import * as kdbxweb from "kdbxweb";
+import type * as kdbxweb from "kdbxweb";
 
 // Keep in sync with tagsSchema in contract.ts (do not value-import contract.ts in browser bundle).
 export const MAX_TAG_LENGTH = 128;
@@ -24,7 +24,13 @@ export interface VaultGroup {
 
 function fieldText(val: kdbxweb.KdbxEntryField | null | undefined): string {
   if (val == null) return "";
-  if (val instanceof kdbxweb.ProtectedValue) return val.getText();
+  if (
+    typeof val === "object" &&
+    "getText" in val &&
+    typeof val.getText === "function"
+  ) {
+    return val.getText();
+  }
   return String(val);
 }
 
