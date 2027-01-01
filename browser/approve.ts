@@ -1,12 +1,28 @@
 import { argon2d, argon2id } from "hash-wasm";
 import * as kdbxweb from "kdbxweb";
-import type { CreateConstraints, PendingRequest } from "../contract.js";
+import type {
+  CreateConstraints,
+  DeviceRecord,
+  PendingRequest,
+  SessionEnvelope,
+} from "../contract.js";
+import {
+  MASTER_PASSWORD_TTL_MS,
+  decryptEnvelopeWithPrivateKey,
+  deviceVerificationCode,
+  encryptEnvelopeForDevice,
+  fromBase64Url,
+  generateDeviceKeyPair,
+  signDeviceMac,
+  toBase64Url,
+  unwrapPrivateKeyWithPrf,
+  verifyDeviceMac,
+  wrapPrivateKeyWithPrf,
+} from "../crypto.js";
 
-const MASTER_PASSWORD_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
-const STORAGE_KEY = "latch_webauthn_v1";
+const DEVICE_ID_STORAGE_KEY = "latch_device_id_v1";
 const API_BASE = "/api/v1/plugins/latch/http";
 
-// Wire KDBX4 Argon2d / Argon2id using hash-wasm (inlined WASM, no external files).
 kdbxweb.CryptoEngine.setArgon2Impl(
   async (
     password,
@@ -33,20 +49,12 @@ kdbxweb.CryptoEngine.setArgon2Impl(
   },
 );
 
-interface StoredWebAuthnState {
-  credentialId: string; // base64url — kept across 24h expiry so we reuse the same passkey
-  wrapped?: {
-    prfSalt: string; // base64url
-    iv: string; // base64url
-    ciphertext: string; // base64url
-    expiresAt: number;
-  };
-}
-
 interface RequestPayload {
   request: PendingRequest;
   kdbxBase64: string;
   kdbxSha256: string;
+  devices: DeviceRecord[];
+  envelopes: SessionEnvelope[];
 }
 
 interface VaultEntry {
@@ -65,26 +73,9 @@ interface VaultGroup {
   group: kdbxweb.KdbxGroup;
 }
 
-// ── Base64 / Base64URL helpers ─────────────────────────────────────────
-
-function toBase64Url(bytes: Uint8Array): string {
-  let bin = "";
-  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-}
-
-function fromBase64Url(str: string): Uint8Array<ArrayBuffer> {
-  const padded = str.replace(/-/g, "+").replace(/_/g, "/") +
-    "===".slice((str.length + 3) % 4);
-  const bin = atob(padded);
-  const out = new Uint8Array(new ArrayBuffer(bin.length));
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-  return out;
-}
-
 function fromBase64(b64: string): ArrayBuffer {
   const bin = atob(b64);
-  const out = new Uint8Array(bin.length);
+  const out = new Uint8Array(new ArrayBuffer(bin.length));
   for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
   return out.buffer;
 }
@@ -99,165 +90,66 @@ function toBase64(buf: ArrayBuffer): string {
   return btoa(chunks.join(""));
 }
 
-// ── WebAuthn PRF + 24h wrapped master password ─────────────────────────
-
-function loadStoredState(): StoredWebAuthnState | null {
+function getLocalDeviceId(): string | null {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as StoredWebAuthnState;
-    if (!parsed || typeof parsed.credentialId !== "string") return null;
-    if (parsed.wrapped && parsed.wrapped.expiresAt <= Date.now()) {
-      // Expired: purge wrapped ciphertext, keep credentialId so we reuse the passkey.
-      const pruned: StoredWebAuthnState = { credentialId: parsed.credentialId };
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(pruned));
-      return pruned;
-    }
-    return parsed;
+    return localStorage.getItem(DEVICE_ID_STORAGE_KEY);
   } catch {
     return null;
   }
 }
 
-function saveStoredState(state: StoredWebAuthnState | null): void {
-  if (state === null) {
-    localStorage.removeItem(STORAGE_KEY);
-  } else {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-  }
+function setLocalDeviceId(id: string): void {
+  localStorage.setItem(DEVICE_ID_STORAGE_KEY, id);
 }
 
-async function deriveAesKeyFromPrf(prfOutput: ArrayBuffer): Promise<CryptoKey> {
-  const ikm = await crypto.subtle.importKey(
-    "raw",
-    prfOutput,
-    "HKDF",
-    false,
-    ["deriveKey"],
-  );
-  return crypto.subtle.deriveKey(
-    {
-      name: "HKDF",
-      hash: "SHA-256",
-      salt: new TextEncoder().encode("bb-plugin-latch-kdbx-wrap-v1"),
-      info: new TextEncoder().encode("aes-256-gcm"),
-    },
-    ikm,
-    { name: "AES-GCM", length: 256 },
-    false,
-    ["encrypt", "decrypt"],
-  );
+function defaultDeviceLabel(): string {
+  const ua = navigator.userAgent;
+  const os = /Android/i.test(ua)
+    ? "Android"
+    : /iPhone|iPad/i.test(ua)
+      ? "iOS"
+      : /Macintosh|Mac OS/i.test(ua)
+        ? "Mac"
+        : /Linux/i.test(ua)
+          ? "Linux"
+          : "Device";
+  const browser = /Edg\//i.test(ua)
+    ? "Edge"
+    : /Chrome\//i.test(ua)
+      ? "Chrome"
+      : /Firefox\//i.test(ua)
+        ? "Firefox"
+        : /Safari\//i.test(ua)
+          ? "Safari"
+          : "Browser";
+  return `${os} ${browser}`;
 }
 
-async function wrapMasterPassword(
-  credentialId: string,
-  prfSalt: Uint8Array,
-  prfOutput: ArrayBuffer,
-  masterPassword: string,
-): Promise<StoredWebAuthnState> {
-  const key = await deriveAesKeyFromPrf(prfOutput);
-  const iv = crypto.getRandomValues(new Uint8Array(12));
-  const expiresAt = Date.now() + MASTER_PASSWORD_TTL_MS;
-  const plaintext = new TextEncoder().encode(
-    JSON.stringify({ masterPassword, expiresAt }),
-  );
-  const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, plaintext);
-  const state: StoredWebAuthnState = {
-    credentialId,
-    wrapped: {
-      prfSalt: toBase64Url(prfSalt),
-      iv: toBase64Url(iv),
-      ciphertext: toBase64Url(new Uint8Array(ct)),
-      expiresAt,
-    },
-  };
-  saveStoredState(state);
-  return state;
+async function postJson(path: string, body: unknown): Promise<Response> {
+  return fetch(`${API_BASE}${path}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
 }
 
-async function unwrapWithTouchId(state: StoredWebAuthnState): Promise<string> {
-  if (!state.wrapped || state.wrapped.expiresAt <= Date.now()) {
-    throw new Error("Touch ID unlock expired (24h). Please enter your master password.");
-  }
-  const prfSalt = fromBase64Url(state.wrapped.prfSalt);
-  const credId = fromBase64Url(state.credentialId);
-  const assertion = (await navigator.credentials.get({
-    publicKey: {
-      challenge: crypto.getRandomValues(new Uint8Array(32)),
-      rpId: location.hostname,
-      allowCredentials: [{ type: "public-key", id: credId }],
-      userVerification: "required",
-      extensions: {
-        prf: { eval: { first: prfSalt } },
-      } as AuthenticationExtensionsClientInputs,
-      timeout: 60_000,
-    },
-  })) as PublicKeyCredential | null;
-  if (!assertion) throw new Error("Touch ID cancelled.");
-  const ext = assertion.getClientExtensionResults() as {
-    prf?: { results?: { first?: ArrayBuffer } };
-  };
-  const prfFirst = ext?.prf?.results?.first;
-  if (!prfFirst) {
-    throw new Error("This authenticator did not return a PRF key. Enter master password.");
-  }
-  const key = await deriveAesKeyFromPrf(prfFirst);
-  const ptBuf = await crypto.subtle.decrypt(
-    { name: "AES-GCM", iv: fromBase64Url(state.wrapped.iv) },
-    key,
-    fromBase64Url(state.wrapped.ciphertext),
-  );
-  const payload = JSON.parse(new TextDecoder().decode(ptBuf)) as {
-    masterPassword: string;
-    expiresAt: number;
-  };
-  if (typeof payload.expiresAt !== "number" || payload.expiresAt <= Date.now()) {
-    saveStoredState({ credentialId: state.credentialId });
-    throw new Error("Touch ID unlock expired (24h). Please enter your master password.");
-  }
-  return payload.masterPassword;
-}
+// ── WebAuthn PRF helpers ───────────────────────────────────────────────
 
-async function enrollOrRenewTouchId(
-  existingCredentialId: string | null,
-  masterPassword: string,
-): Promise<{ done: boolean; needsSecondTap?: { credentialId: string; prfSalt: Uint8Array } }> {
-  const prfSalt = crypto.getRandomValues(new Uint8Array(32));
-
-  if (existingCredentialId) {
-    const assertion = (await navigator.credentials.get({
-      publicKey: {
-        challenge: crypto.getRandomValues(new Uint8Array(32)),
-        rpId: location.hostname,
-        allowCredentials: [
-          { type: "public-key", id: fromBase64Url(existingCredentialId) },
-        ],
-        userVerification: "required",
-        extensions: {
-          prf: { eval: { first: prfSalt } },
-        } as AuthenticationExtensionsClientInputs,
-        timeout: 60_000,
-      },
-    })) as PublicKeyCredential | null;
-    if (!assertion) throw new Error("Touch ID cancelled.");
-    const ext = assertion.getClientExtensionResults() as {
-      prf?: { results?: { first?: ArrayBuffer } };
-    };
-    const prfFirst = ext?.prf?.results?.first;
-    if (!prfFirst) {
-      throw new Error("Passkey does not support PRF on this device.");
-    }
-    await wrapMasterPassword(existingCredentialId, prfSalt, prfFirst, masterPassword);
-    return { done: true };
-  }
+async function createPasskeyAndPrf(): Promise<{
+  credentialId: string;
+  prfSalt: Uint8Array<ArrayBuffer>;
+  prfOutput: ArrayBuffer | null;
+}> {
+  const prfSalt = new Uint8Array(new ArrayBuffer(32));
+  crypto.getRandomValues(prfSalt);
 
   const created = (await navigator.credentials.create({
     publicKey: {
       rp: { name: "Latch (BB)", id: location.hostname },
       user: {
         id: crypto.getRandomValues(new Uint8Array(16)),
-        name: "latch-vault",
-        displayName: "Latch KeePass Vault",
+        name: `latch-${Date.now()}`,
+        displayName: `Latch (${defaultDeviceLabel()})`,
       },
       challenge: crypto.getRandomValues(new Uint8Array(32)),
       pubKeyCredParams: [
@@ -281,16 +173,117 @@ async function enrollOrRenewTouchId(
     prf?: { enabled?: boolean; results?: { first?: ArrayBuffer } };
   };
   if (ext?.prf?.results?.first) {
-    await wrapMasterPassword(credentialId, prfSalt, ext.prf.results.first, masterPassword);
-    return { done: true };
+    return { credentialId, prfSalt, prfOutput: ext.prf.results.first };
   }
   if (ext?.prf?.enabled) {
-    saveStoredState({ credentialId });
-    return { done: false, needsSecondTap: { credentialId, prfSalt } };
+    return { credentialId, prfSalt, prfOutput: null };
   }
   throw new Error(
-    "This browser/authenticator does not support the WebAuthn PRF extension. Use master password instead.",
+    "This browser/authenticator does not support the WebAuthn PRF extension.",
   );
+}
+
+async function evalPasskeyPrf(
+  credentialId: string,
+  prfSalt: Uint8Array<ArrayBuffer>,
+): Promise<ArrayBuffer> {
+  const assertion = (await navigator.credentials.get({
+    publicKey: {
+      challenge: crypto.getRandomValues(new Uint8Array(32)),
+      rpId: location.hostname,
+      allowCredentials: [{ type: "public-key", id: fromBase64Url(credentialId) }],
+      userVerification: "required",
+      extensions: {
+        prf: { eval: { first: prfSalt } },
+      } as AuthenticationExtensionsClientInputs,
+      timeout: 60_000,
+    },
+  })) as PublicKeyCredential | null;
+  if (!assertion) throw new Error("Biometric prompt cancelled.");
+  const ext = assertion.getClientExtensionResults() as {
+    prf?: { results?: { first?: ArrayBuffer } };
+  };
+  const prfFirst = ext?.prf?.results?.first;
+  if (!prfFirst) {
+    throw new Error("Authenticator did not return a PRF key.");
+  }
+  return prfFirst;
+}
+
+async function unlockMasterPasswordWithDevice(
+  device: DeviceRecord,
+  envelope: SessionEnvelope,
+): Promise<string> {
+  if (envelope.expiresAt <= Date.now()) {
+    throw new Error("24h session expired. Unlock once on your laptop to renew.");
+  }
+  const prfOutput = await evalPasskeyPrf(
+    device.credentialId,
+    fromBase64Url(device.prfSalt),
+  );
+  const privateKey = await unwrapPrivateKeyWithPrf(
+    device.wrappedPrivateKey,
+    prfOutput,
+  );
+  const { masterPassword } = await decryptEnvelopeWithPrivateKey(
+    envelope,
+    privateKey,
+  );
+  return masterPassword;
+}
+
+async function finishDeviceRegistration(params: {
+  label: string;
+  credentialId: string;
+  prfSalt: Uint8Array<ArrayBuffer>;
+  prfOutput: ArrayBuffer;
+  masterPassword?: string;
+  vaultRootUuid?: string;
+}): Promise<{ device: DeviceRecord; code: string }> {
+  const deviceId = `dev_${toBase64Url(crypto.getRandomValues(new Uint8Array(9)))}`;
+  const { publicKeyJwk, privateKeyPkcs8 } = await generateDeviceKeyPair();
+  const wrappedPrivateKey = await wrapPrivateKeyWithPrf(
+    privateKeyPkcs8,
+    params.prfOutput,
+  );
+  const mac =
+    params.masterPassword && params.vaultRootUuid
+      ? await signDeviceMac(
+          params.masterPassword,
+          params.vaultRootUuid,
+          deviceId,
+          publicKeyJwk,
+        )
+      : null;
+
+  const device: DeviceRecord = {
+    deviceId,
+    label: params.label,
+    credentialId: params.credentialId,
+    prfSalt: toBase64Url(params.prfSalt),
+    publicKeyJwk,
+    wrappedPrivateKey,
+    mac,
+    createdAt: Date.now(),
+  };
+
+  const res = await postJson("/devices/register", device);
+  if (!res.ok) throw new Error(await res.text());
+  setLocalDeviceId(deviceId);
+
+  if (params.masterPassword && mac) {
+    const expiresAt = Date.now() + MASTER_PASSWORD_TTL_MS;
+    const envelope = await encryptEnvelopeForDevice(
+      deviceId,
+      publicKeyJwk,
+      params.masterPassword,
+      expiresAt,
+    );
+    await postJson("/envelopes", { envelopes: [envelope] });
+  }
+
+  const code = await deviceVerificationCode(deviceId, publicKeyJwk);
+  return { device, code };
 }
 
 // ── KeePass parsing, search, and password generation ───────────────────
@@ -355,7 +348,9 @@ function searchEntries(entries: VaultEntry[], query: string): VaultEntry[] {
     if (user.includes(q)) score += 20;
     scored.push({ entry, score });
   }
-  scored.sort((a, b) => b.score - a.score || a.entry.title.localeCompare(b.entry.title));
+  scored.sort(
+    (a, b) => b.score - a.score || a.entry.title.localeCompare(b.entry.title),
+  );
   return scored.map((s) => s.entry);
 }
 
@@ -374,17 +369,14 @@ function generatePassword(c: CreateConstraints): string {
   if (c.uppercase) sets.push("ABCDEFGHIJKLMNOPQRSTUVWXYZ");
   if (c.numbers) sets.push("0123456789");
   if (c.symbols) sets.push("!@#$%^&*()-_=+[]{};:,.?");
-  if (sets.length === 0) sets.push("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789");
+  if (sets.length === 0) {
+    sets.push("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789");
+  }
 
   const all = sets.join("");
   const chars: string[] = [];
-  for (const set of sets) {
-    chars.push(set[randomInt(set.length)]);
-  }
-  while (chars.length < c.length) {
-    chars.push(all[randomInt(all.length)]);
-  }
-  // Fisher-Yates shuffle
+  for (const set of sets) chars.push(set[randomInt(set.length)]);
+  while (chars.length < c.length) chars.push(all[randomInt(all.length)]);
   for (let i = chars.length - 1; i > 0; i--) {
     const j = randomInt(i + 1);
     const tmp = chars[i];
@@ -402,7 +394,7 @@ function formatRemaining(expiresAt: number): string {
   return `${mins}m`;
 }
 
-// ── DOM helpers & UI ───────────────────────────────────────────────────
+// ── DOM helper ─────────────────────────────────────────────────────────
 
 function el<K extends keyof HTMLElementTagNameMap>(
   tag: K,
@@ -418,29 +410,136 @@ function el<K extends keyof HTMLElementTagNameMap>(
   }
   for (const child of children) {
     if (child == null) continue;
-    node.append(typeof child === "string" ? document.createTextNode(child) : child);
+    node.append(
+      typeof child === "string" ? document.createTextNode(child) : child,
+    );
   }
   return node;
 }
 
-async function postJson(path: string, body: unknown): Promise<Response> {
-  return fetch(`${API_BASE}${path}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
+// ── Dedicated /enroll page (for Android phone — zero master password) ──
+
+async function renderEnrollPage(root: HTMLElement) {
+  const statusEl = el("p", { class: "err" });
+  const labelInput = el("input", {
+    class: "input",
+    value: defaultDeviceLabel(),
+    placeholder: "Device name (e.g. Pixel Chrome)",
   });
+  const enrollBtn = el(
+    "button",
+    { class: "btn primary big", type: "button" },
+    "Enroll Fingerprint / Touch ID",
+  );
+
+  let pendingSecondTap: {
+    credentialId: string;
+    prfSalt: Uint8Array<ArrayBuffer>;
+  } | null = null;
+
+  enrollBtn.addEventListener("click", async () => {
+    enrollBtn.disabled = true;
+    statusEl.className = "muted";
+    statusEl.textContent = "Waiting for biometric prompt…";
+    try {
+      const label = labelInput.value.trim() || defaultDeviceLabel();
+      let credentialId: string;
+      let prfSalt: Uint8Array<ArrayBuffer>;
+      let prfOutput: ArrayBuffer;
+
+      if (pendingSecondTap) {
+        credentialId = pendingSecondTap.credentialId;
+        prfSalt = pendingSecondTap.prfSalt;
+        prfOutput = await evalPasskeyPrf(credentialId, prfSalt);
+      } else {
+        const res = await createPasskeyAndPrf();
+        if (!res.prfOutput) {
+          pendingSecondTap = {
+            credentialId: res.credentialId,
+            prfSalt: res.prfSalt,
+          };
+          enrollBtn.disabled = false;
+          enrollBtn.textContent = "Tap once more to finish enrollment";
+          statusEl.textContent =
+            "Passkey created — tap your fingerprint once more to wrap the device key.";
+          return;
+        }
+        credentialId = res.credentialId;
+        prfSalt = res.prfSalt;
+        prfOutput = res.prfOutput;
+      }
+
+      statusEl.textContent = "Generating device keypair…";
+      const { code } = await finishDeviceRegistration({
+        label,
+        credentialId,
+        prfSalt,
+        prfOutput,
+      });
+
+      root.replaceChildren(
+        el(
+          "div",
+          { class: "card" },
+          el("h1", {}, "Device enrolled (pending trust)"),
+          el(
+            "p",
+            { class: "muted" },
+            "Next time you unlock Latch with your master password on your laptop, verify this code matches and click Trust:",
+          ),
+          el("div", { class: "code-box" }, code),
+          el(
+            "p",
+            { class: "muted small" },
+            "You will never need to type your KeePass master password on this device.",
+          ),
+        ),
+      );
+    } catch (err) {
+      enrollBtn.disabled = false;
+      statusEl.className = "err";
+      statusEl.textContent = err instanceof Error ? err.message : String(err);
+    }
+  });
+
+  root.replaceChildren(
+    el(
+      "div",
+      { class: "card" },
+      el("h1", {}, "Enroll this device"),
+      el(
+        "p",
+        { class: "muted small" },
+        "Create a hardware-bound keypair locked to your fingerprint/Touch ID. Then approve its verification code from your laptop.",
+      ),
+      el("label", { class: "label" }, "Device label", labelInput),
+      enrollBtn,
+      statusEl,
+    ),
+  );
 }
+
+// ── Main approval page (/approve?id=...) ───────────────────────────────
 
 async function main() {
   const root = document.getElementById("app")!;
+
+  if (location.pathname.endsWith("/enroll")) {
+    await renderEnrollPage(root);
+    return;
+  }
+
   const params = new URLSearchParams(location.search);
   const requestId = params.get("id");
 
   if (!requestId) {
     root.replaceChildren(
-      el("div", { class: "card" },
+      el(
+        "div",
+        { class: "card" },
         el("h1", {}, "Latch"),
         el("p", { class: "muted" }, "Missing request id."),
+        el("a", { class: "btn", href: `${API_BASE}/enroll` }, "Enroll this device"),
       ),
     );
     return;
@@ -448,17 +547,22 @@ async function main() {
 
   let payload: RequestPayload;
   try {
-    const res = await fetch(`${API_BASE}/request?id=${encodeURIComponent(requestId)}`);
-    if (!res.ok) {
-      const text = await res.text();
-      throw new Error(text || `HTTP ${res.status}`);
-    }
+    const res = await fetch(
+      `${API_BASE}/request?id=${encodeURIComponent(requestId)}`,
+    );
+    if (!res.ok) throw new Error((await res.text()) || `HTTP ${res.status}`);
     payload = (await res.json()) as RequestPayload;
   } catch (err) {
     root.replaceChildren(
-      el("div", { class: "card" },
+      el(
+        "div",
+        { class: "card" },
         el("h1", {}, "Latch"),
-        el("p", { class: "err" }, err instanceof Error ? err.message : String(err)),
+        el(
+          "p",
+          { class: "err" },
+          err instanceof Error ? err.message : String(err),
+        ),
       ),
     );
     return;
@@ -467,13 +571,52 @@ async function main() {
   const kdbxBytes = fromBase64(payload.kdbxBase64);
   let db: kdbxweb.Kdbx | null = null;
   let unlockedPassword: string | null = null;
-  let unlockedViaTouchId = false;
+  let vaultRootUuid: string | null = null;
+  let unlockedViaBiometric = false;
+  let tamperedDevices: DeviceRecord[] = [];
+  let renewedCount = 0;
 
   async function decryptVault(masterPassword: string): Promise<kdbxweb.Kdbx> {
     const credentials = new kdbxweb.Credentials(
       kdbxweb.ProtectedValue.fromString(masterPassword),
     );
     return kdbxweb.Kdbx.load(kdbxBytes.slice(0), credentials);
+  }
+
+  /**
+   * After unlocking with the master password (e.g. on laptop), verify every
+   * trusted device's HMAC against HKDF(masterPassword, vaultRootUuid) and
+   * automatically refresh 24h envelopes for all verified devices (Mac + Android!).
+   */
+  async function verifyAndRenewDevices(
+    masterPassword: string,
+    rootUuid: string,
+  ): Promise<void> {
+    tamperedDevices = [];
+    renewedCount = 0;
+    const expiresAt = Date.now() + MASTER_PASSWORD_TTL_MS;
+    const freshEnvelopes: SessionEnvelope[] = [];
+
+    for (const dev of payload.devices) {
+      if (dev.mac === null) continue; // pending approval, do not encrypt to it
+      const valid = await verifyDeviceMac(masterPassword, rootUuid, dev);
+      if (!valid) {
+        tamperedDevices.push(dev);
+        continue;
+      }
+      const env = await encryptEnvelopeForDevice(
+        dev.deviceId,
+        dev.publicKeyJwk,
+        masterPassword,
+        expiresAt,
+      );
+      freshEnvelopes.push(env);
+    }
+
+    if (freshEnvelopes.length > 0) {
+      const res = await postJson("/envelopes", { envelopes: freshEnvelopes });
+      if (res.ok) renewedCount = freshEnvelopes.length;
+    }
   }
 
   async function handleDeny() {
@@ -485,7 +628,9 @@ async function main() {
 
   function renderDone(title: string, message: string) {
     root.replaceChildren(
-      el("div", { class: "card" },
+      el(
+        "div",
+        { class: "card" },
         el("h1", {}, title),
         el("p", { class: "muted" }, message),
       ),
@@ -494,68 +639,96 @@ async function main() {
 
   function renderRequestHeader(): HTMLElement {
     const req = payload.request;
-    const summary = req.kind === "read"
-      ? `Search: "${req.query ?? ""}"`
-      : `Create entry: "${req.createSpec?.title ?? ""}" (${req.createSpec?.username ?? ""})`;
-    return el("div", { class: "req-box" },
-      el("div", { class: "req-kind" }, req.kind === "read" ? "CREDENTIAL REQUEST" : "CREATE CREDENTIAL"),
+    const summary =
+      req.kind === "read"
+        ? `Search: "${req.query ?? ""}"`
+        : `Create entry: "${req.createSpec?.title ?? ""}" (${req.createSpec?.username ?? ""})`;
+    return el(
+      "div",
+      { class: "req-box" },
+      el(
+        "div",
+        { class: "req-kind" },
+        req.kind === "read" ? "CREDENTIAL REQUEST" : "CREATE CREDENTIAL",
+      ),
       el("div", { class: "req-summary" }, summary),
       req.reason ? el("div", { class: "muted" }, `Reason: ${req.reason}`) : null,
     );
   }
 
   function renderUnlock(errorMsg?: string) {
-    const stored = loadStoredState();
-    const canTouchId = Boolean(
-      stored?.wrapped && stored.wrapped.expiresAt > Date.now() && window.PublicKeyCredential,
+    const localDeviceId = getLocalDeviceId();
+    const myDevice = localDeviceId
+      ? payload.devices.find((d) => d.deviceId === localDeviceId) ?? null
+      : null;
+    const myEnvelope = myDevice
+      ? payload.envelopes.find(
+          (e) => e.deviceId === myDevice.deviceId && e.expiresAt > Date.now(),
+        ) ?? null
+      : null;
+    const canBiometric = Boolean(
+      myDevice && myDevice.mac !== null && myEnvelope && window.PublicKeyCredential,
     );
-    const expiredNote =
-      stored && !stored.wrapped
-        ? "Touch ID session expired (24h). Enter your master password to re-authenticate."
-        : null;
 
     const statusEl = el("p", { class: "err" }, errorMsg ?? "");
-    const card = el("div", { class: "card" },
+    const card = el(
+      "div",
+      { class: "card" },
       el("h1", {}, "Latch"),
       renderRequestHeader(),
     );
 
-    if (canTouchId && stored?.wrapped) {
-      const touchBtn = el("button", { class: "btn primary big", type: "button" }, "Unlock with Touch ID");
-      touchBtn.addEventListener("click", async () => {
-        touchBtn.disabled = true;
-        statusEl.textContent = "Waiting for Touch ID…";
+    if (canBiometric && myDevice && myEnvelope) {
+      const bioBtn = el(
+        "button",
+        { class: "btn primary big", type: "button" },
+        `Unlock with Biometrics (${myDevice.label})`,
+      );
+      bioBtn.addEventListener("click", async () => {
+        bioBtn.disabled = true;
         statusEl.className = "muted";
+        statusEl.textContent = "Waiting for biometric prompt…";
         try {
-          const pw = await unwrapWithTouchId(stored);
+          const pw = await unlockMasterPasswordWithDevice(myDevice, myEnvelope);
           statusEl.textContent = "Decrypting vault…";
           db = await decryptVault(pw);
           unlockedPassword = pw;
-          unlockedViaTouchId = true;
+          vaultRootUuid = db.groups[0]?.uuid.id ?? "root";
+          unlockedViaBiometric = true;
           renderUnlocked();
         } catch (err) {
-          touchBtn.disabled = false;
+          bioBtn.disabled = false;
           statusEl.className = "err";
-          statusEl.textContent = err instanceof Error ? err.message : String(err);
+          statusEl.textContent =
+            err instanceof Error ? err.message : String(err);
         }
       });
 
-      const resetBtn = el("button", { class: "btn link", type: "button" }, "Forget Touch ID");
-      resetBtn.addEventListener("click", () => {
-        saveStoredState(null);
-        renderUnlock();
-      });
-
       card.append(
-        touchBtn,
-        el("div", { class: "row-between muted small" },
-          el("span", {}, `Touch ID expires in ${formatRemaining(stored.wrapped.expiresAt)}`),
-          resetBtn,
+        bioBtn,
+        el(
+          "div",
+          { class: "muted small" },
+          `24h session expires in ${formatRemaining(myEnvelope.expiresAt)}`,
         ),
         el("hr"),
       );
-    } else if (expiredNote) {
-      card.append(el("p", { class: "muted small" }, expiredNote));
+    } else if (myDevice && myDevice.mac === null) {
+      const codeHolder = el("p", { class: "muted small" }, "Waiting for laptop approval…");
+      void deviceVerificationCode(myDevice.deviceId, myDevice.publicKeyJwk).then(
+        (code) => {
+          codeHolder.textContent = `This device (${myDevice.label}) is pending approval on your laptop. Verification code: ${code}`;
+        },
+      );
+      card.append(codeHolder);
+    } else if (myDevice && !myEnvelope) {
+      card.append(
+        el(
+          "p",
+          { class: "muted small" },
+          `24h session expired for ${myDevice.label}. Unlock once with your master password on your laptop to renew all trusted devices.`,
+        ),
+      );
     }
 
     const pwInput = el("input", {
@@ -564,10 +737,14 @@ async function main() {
       autocomplete: "current-password",
       class: "input",
     });
-    const unlockBtn = el("button", {
-      class: canTouchId ? "btn" : "btn primary big",
-      type: "submit",
-    }, "Unlock with master password");
+    const unlockBtn = el(
+      "button",
+      {
+        class: canBiometric ? "btn" : "btn primary big",
+        type: "submit",
+      },
+      "Unlock with master password",
+    );
 
     const form = el("form", { class: "stack" }, pwInput, unlockBtn);
     form.addEventListener("submit", async (e) => {
@@ -580,62 +757,255 @@ async function main() {
       try {
         db = await decryptVault(pw);
         unlockedPassword = pw;
-        unlockedViaTouchId = false;
+        vaultRootUuid = db.groups[0]?.uuid.id ?? "root";
+        unlockedViaBiometric = false;
+        await verifyAndRenewDevices(pw, vaultRootUuid);
         renderUnlocked();
       } catch (err) {
         unlockBtn.disabled = false;
         statusEl.className = "err";
         statusEl.textContent =
-          err instanceof Error ? `Failed to decrypt: ${err.message}` : "Failed to decrypt vault.";
+          err instanceof Error
+            ? `Failed to decrypt: ${err.message}`
+            : "Failed to decrypt vault.";
       }
     });
 
-    const denyBtn = el("button", { class: "btn danger", type: "button" }, "Deny request");
+    const denyBtn = el(
+      "button",
+      { class: "btn danger", type: "button" },
+      "Deny request",
+    );
     denyBtn.addEventListener("click", () => void handleDeny());
 
-    card.append(form, statusEl, el("div", { class: "footer" }, denyBtn));
+    const enrollLink = !myDevice && window.PublicKeyCredential
+      ? el(
+          "a",
+          { class: "btn link", href: `${API_BASE}/enroll` },
+          "Enroll this device",
+        )
+      : el("span");
+
+    card.append(
+      form,
+      statusEl,
+      el("div", { class: "footer" }, enrollLink, denyBtn),
+    );
     root.replaceChildren(card);
-    if (!canTouchId) pwInput.focus();
+    if (!canBiometric) pwInput.focus();
   }
 
-  function renderTouchIdBanner(): HTMLElement | null {
-    if (!window.PublicKeyCredential || !unlockedPassword || unlockedViaTouchId) return null;
-    const stored = loadStoredState();
-    const label = stored?.credentialId
-      ? "Renew Touch ID for 24h"
-      : "Enable Touch ID for 24h";
-    const banner = el("div", { class: "banner" });
-    const msg = el("span", { class: "small" }, "Skip typing your master password for the next 24h.");
-    const btn = el("button", { class: "btn small-btn", type: "button" }, label);
-    let pendingSecondTap: { credentialId: string; prfSalt: Uint8Array } | null = null;
+  function renderDeviceBanners(): HTMLElement | null {
+    const container = el("div", { class: "stack" });
+    let hasContent = false;
 
-    btn.addEventListener("click", async () => {
-      if (!unlockedPassword) return;
-      btn.disabled = true;
-      try {
-        if (pendingSecondTap) {
-          await enrollOrRenewTouchId(pendingSecondTap.credentialId, unlockedPassword);
-          banner.replaceChildren(el("span", { class: "ok small" }, "Touch ID enabled for 24h."));
-          return;
-        }
-        const res = await enrollOrRenewTouchId(stored?.credentialId ?? null, unlockedPassword);
-        if (res.done) {
-          banner.replaceChildren(el("span", { class: "ok small" }, "Touch ID enabled for 24h."));
-        } else if (res.needsSecondTap) {
-          pendingSecondTap = res.needsSecondTap;
-          msg.textContent = "Passkey created — tap once more to finish 24h setup.";
-          btn.textContent = "Tap Touch ID to finish";
-          btn.disabled = false;
-        }
-      } catch (err) {
-        btn.disabled = false;
-        msg.textContent = err instanceof Error ? err.message : String(err);
-        msg.className = "err small";
+    if (tamperedDevices.length > 0) {
+      hasContent = true;
+      const names = tamperedDevices.map((d) => d.label).join(", ");
+      const warn = el(
+        "div",
+        { class: "warn-banner" },
+        el(
+          "div",
+          {},
+          `Security warning: refused to encrypt to ${tamperedDevices.length} device(s) with invalid MAC (${names}).`,
+        ),
+      );
+      for (const bad of tamperedDevices) {
+        const rmBtn = el(
+          "button",
+          { class: "btn danger small-btn", type: "button" },
+          `Remove "${bad.label}"`,
+        );
+        rmBtn.addEventListener("click", async () => {
+          await postJson("/devices/delete", { deviceId: bad.deviceId });
+          payload.devices = payload.devices.filter(
+            (d) => d.deviceId !== bad.deviceId,
+          );
+          tamperedDevices = tamperedDevices.filter(
+            (d) => d.deviceId !== bad.deviceId,
+          );
+          rmBtn.remove();
+        });
+        warn.append(rmBtn);
       }
-    });
+      container.append(warn);
+    }
 
-    banner.append(msg, btn);
-    return banner;
+    if (!unlockedViaBiometric && renewedCount > 0) {
+      hasContent = true;
+      container.append(
+        el(
+          "div",
+          { class: "ok small" },
+          `Renewed 24h biometric unlock for ${renewedCount} trusted device(s).`,
+        ),
+      );
+    }
+
+    // Pending devices waiting for visual code verification + HMAC trust
+    const pendingDevices = payload.devices.filter((d) => d.mac === null);
+    if (pendingDevices.length > 0 && unlockedPassword && vaultRootUuid) {
+      hasContent = true;
+      for (const pending of pendingDevices) {
+        const row = el("div", { class: "banner" });
+        const info = el(
+          "span",
+          { class: "small" },
+          `Pending device: ${pending.label} (computing code…)`,
+        );
+        void deviceVerificationCode(pending.deviceId, pending.publicKeyJwk).then(
+          (code) => {
+            info.textContent = `Pending device: ${pending.label} — Code: ${code}`;
+          },
+        );
+        const trustBtn = el(
+          "button",
+          { class: "btn primary small-btn", type: "button" },
+          "Trust",
+        );
+        const rejectBtn = el(
+          "button",
+          { class: "btn danger small-btn", type: "button" },
+          "Reject",
+        );
+
+        trustBtn.addEventListener("click", async () => {
+          if (!unlockedPassword || !vaultRootUuid) return;
+          trustBtn.disabled = true;
+          rejectBtn.disabled = true;
+          try {
+            const mac = await signDeviceMac(
+              unlockedPassword,
+              vaultRootUuid,
+              pending.deviceId,
+              pending.publicKeyJwk,
+            );
+            const envelope = await encryptEnvelopeForDevice(
+              pending.deviceId,
+              pending.publicKeyJwk,
+              unlockedPassword,
+              Date.now() + MASTER_PASSWORD_TTL_MS,
+            );
+            const res = await postJson("/devices/trust", {
+              deviceId: pending.deviceId,
+              mac,
+              envelope,
+            });
+            if (!res.ok) throw new Error(await res.text());
+            pending.mac = mac;
+            row.replaceChildren(
+              el(
+                "span",
+                { class: "ok small" },
+                `Trusted "${pending.label}" for 24h.`,
+              ),
+            );
+          } catch (err) {
+            trustBtn.disabled = false;
+            rejectBtn.disabled = false;
+            info.textContent =
+              err instanceof Error ? err.message : String(err);
+            info.className = "err small";
+          }
+        });
+
+        rejectBtn.addEventListener("click", async () => {
+          await postJson("/devices/delete", { deviceId: pending.deviceId });
+          payload.devices = payload.devices.filter(
+            (d) => d.deviceId !== pending.deviceId,
+          );
+          row.remove();
+        });
+
+        row.append(info, el("div", { class: "row" }, trustBtn, rejectBtn));
+        container.append(row);
+      }
+    }
+
+    // Offer 1-tap enrollment for the current laptop if not enrolled yet
+    const localDeviceId = getLocalDeviceId();
+    const currentEnrolled =
+      localDeviceId !== null &&
+      payload.devices.some((d) => d.deviceId === localDeviceId);
+    if (
+      !currentEnrolled &&
+      window.PublicKeyCredential &&
+      unlockedPassword &&
+      vaultRootUuid
+    ) {
+      hasContent = true;
+      const banner = el("div", { class: "banner" });
+      const msg = el(
+        "span",
+        { class: "small" },
+        "Enroll this browser for 24h Touch ID / biometric unlock.",
+      );
+      const btn = el(
+        "button",
+        { class: "btn small-btn", type: "button" },
+        "Enable Biometrics (24h)",
+      );
+      let pendingSecondTap: {
+        credentialId: string;
+        prfSalt: Uint8Array<ArrayBuffer>;
+      } | null = null;
+
+      btn.addEventListener("click", async () => {
+        if (!unlockedPassword || !vaultRootUuid) return;
+        btn.disabled = true;
+        try {
+          let credentialId: string;
+          let prfSalt: Uint8Array<ArrayBuffer>;
+          let prfOutput: ArrayBuffer;
+          if (pendingSecondTap) {
+            credentialId = pendingSecondTap.credentialId;
+            prfSalt = pendingSecondTap.prfSalt;
+            prfOutput = await evalPasskeyPrf(credentialId, prfSalt);
+          } else {
+            const res = await createPasskeyAndPrf();
+            if (!res.prfOutput) {
+              pendingSecondTap = {
+                credentialId: res.credentialId,
+                prfSalt: res.prfSalt,
+              };
+              msg.textContent = "Passkey created — tap once more to finish.";
+              btn.textContent = "Tap to finish";
+              btn.disabled = false;
+              return;
+            }
+            credentialId = res.credentialId;
+            prfSalt = res.prfSalt;
+            prfOutput = res.prfOutput;
+          }
+          const { device } = await finishDeviceRegistration({
+            label: defaultDeviceLabel(),
+            credentialId,
+            prfSalt,
+            prfOutput,
+            masterPassword: unlockedPassword,
+            vaultRootUuid,
+          });
+          payload.devices.push(device);
+          banner.replaceChildren(
+            el(
+              "span",
+              { class: "ok small" },
+              `Enabled biometrics for ${device.label} (24h).`,
+            ),
+          );
+        } catch (err) {
+          btn.disabled = false;
+          msg.textContent = err instanceof Error ? err.message : String(err);
+          msg.className = "err small";
+        }
+      });
+
+      banner.append(msg, btn);
+      container.append(banner);
+    }
+
+    return hasContent ? container : null;
   }
 
   function renderUnlocked() {
@@ -667,12 +1037,18 @@ async function main() {
         if (!res.ok) throw new Error(await res.text());
         db = null;
         unlockedPassword = null;
-        renderDone("Approved", `Granted "${entry.title}" to this thread. You can close this tab.`);
-        try { window.close(); } catch {}
+        renderDone(
+          "Approved",
+          `Granted "${entry.title}" to this thread. You can close this tab.`,
+        );
+        try {
+          window.close();
+        } catch {}
       } catch (err) {
         button.disabled = false;
         statusEl.className = "err";
-        statusEl.textContent = err instanceof Error ? err.message : String(err);
+        statusEl.textContent =
+          err instanceof Error ? err.message : String(err);
       }
     }
 
@@ -700,10 +1076,16 @@ async function main() {
         );
         bigBtn.addEventListener("click", () => void approveEntry(only, bigBtn));
         listBox.append(
-          el("div", { class: "entry-card single" },
+          el(
+            "div",
+            { class: "entry-card single" },
             el("div", { class: "entry-title" }, only.title || "(untitled)"),
-            only.username ? el("div", { class: "muted small" }, `Username: ${only.username}`) : null,
-            only.url ? el("div", { class: "muted small" }, `URL: ${only.url}`) : null,
+            only.username
+              ? el("div", { class: "muted small" }, `Username: ${only.username}`)
+              : null,
+            only.url
+              ? el("div", { class: "muted small" }, `URL: ${only.url}`)
+              : null,
             el("div", { class: "muted small" }, `Group: ${only.groupPath}`),
             bigBtn,
           ),
@@ -711,13 +1093,26 @@ async function main() {
         return;
       }
       for (const entry of matches.slice(0, 30)) {
-        const btn = el("button", { class: "btn primary small-btn", type: "button" }, "Approve");
+        const btn = el(
+          "button",
+          { class: "btn primary small-btn", type: "button" },
+          "Approve",
+        );
         btn.addEventListener("click", () => void approveEntry(entry, btn));
         listBox.append(
-          el("div", { class: "entry-row" },
-            el("div", { class: "entry-info" },
+          el(
+            "div",
+            { class: "entry-row" },
+            el(
+              "div",
+              { class: "entry-info" },
               el("div", { class: "entry-title" }, entry.title || "(untitled)"),
-              el("div", { class: "muted small" }, [entry.username, entry.url].filter(Boolean).join(" · ") || entry.groupPath),
+              el(
+                "div",
+                { class: "muted small" },
+                [entry.username, entry.url].filter(Boolean).join(" · ") ||
+                  entry.groupPath,
+              ),
             ),
             btn,
           ),
@@ -728,18 +1123,24 @@ async function main() {
     searchInput.addEventListener("input", updateList);
     updateList();
 
-    const denyBtn = el("button", { class: "btn danger", type: "button" }, "Deny");
+    const denyBtn = el(
+      "button",
+      { class: "btn danger", type: "button" },
+      "Deny",
+    );
     denyBtn.addEventListener("click", () => void handleDeny());
 
     root.replaceChildren(
-      el("div", { class: "card" },
+      el(
+        "div",
+        { class: "card" },
         el("h1", {}, "Select credential"),
         renderRequestHeader(),
-        renderTouchIdBanner(),
+        renderDeviceBanners(),
         searchInput,
         listBox,
         statusEl,
-        el("div", { class: "footer" }, denyBtn),
+        el("div", { class: "footer" }, el("span"), denyBtn),
       ),
     );
   }
@@ -749,23 +1150,43 @@ async function main() {
     const { groups } = collectVault(vault);
     const statusEl = el("p", { class: "err" });
 
-    const titleInput = el("input", { class: "input", value: spec.title, placeholder: "Title" });
-    const userInput = el("input", { class: "input", value: spec.username, placeholder: "Username" });
-    const urlInput = el("input", { class: "input", value: spec.url, placeholder: "URL" });
+    const titleInput = el("input", {
+      class: "input",
+      value: spec.title,
+      placeholder: "Title",
+    });
+    const userInput = el("input", {
+      class: "input",
+      value: spec.username,
+      placeholder: "Username",
+    });
+    const urlInput = el("input", {
+      class: "input",
+      value: spec.url,
+      placeholder: "URL",
+    });
     const pwInput = el("input", {
       class: "input mono",
       type: "password",
       value: generatePassword(spec.constraints),
     });
 
-    const toggleBtn = el("button", { class: "btn small-btn", type: "button" }, "Show");
+    const toggleBtn = el(
+      "button",
+      { class: "btn small-btn", type: "button" },
+      "Show",
+    );
     toggleBtn.addEventListener("click", () => {
       const show = pwInput.type === "password";
       pwInput.type = show ? "text" : "password";
       toggleBtn.textContent = show ? "Hide" : "Show";
     });
 
-    const regenBtn = el("button", { class: "btn small-btn", type: "button" }, "Regenerate");
+    const regenBtn = el(
+      "button",
+      { class: "btn small-btn", type: "button" },
+      "Regenerate",
+    );
     regenBtn.addEventListener("click", () => {
       pwInput.value = generatePassword(spec.constraints);
     });
@@ -775,13 +1196,21 @@ async function main() {
       groupSelect.append(el("option", { value: g.uuid }, g.path));
     }
 
-    const saveBtn = el("button", { class: "btn primary big", type: "submit" }, "Save to KeePass & Approve");
-    const form = el("form", { class: "stack" },
+    const saveBtn = el(
+      "button",
+      { class: "btn primary big", type: "submit" },
+      "Save to KeePass & Approve",
+    );
+    const form = el(
+      "form",
+      { class: "stack" },
       el("label", { class: "label" }, "Title", titleInput),
       el("label", { class: "label" }, "Username", userInput),
       el("label", { class: "label" }, "URL", urlInput),
       el("label", { class: "label" }, "Group", groupSelect),
-      el("div", { class: "label" },
+      el(
+        "div",
+        { class: "label" },
         el("span", {}, "Generated password"),
         el("div", { class: "row" }, pwInput, toggleBtn, regenBtn),
       ),
@@ -802,7 +1231,9 @@ async function main() {
       statusEl.className = "muted";
       statusEl.textContent = "Encrypting and saving to KeePass…";
       try {
-        const target = groups.find((g) => g.uuid === groupSelect.value)?.group ?? vault.getDefaultGroup();
+        const target =
+          groups.find((g) => g.uuid === groupSelect.value)?.group ??
+          vault.getDefaultGroup();
         const entry = vault.createEntry(target);
         entry.fields.set("Title", title);
         entry.fields.set("UserName", username);
@@ -822,26 +1253,38 @@ async function main() {
         if (!res.ok) throw new Error(await res.text());
         db = null;
         unlockedPassword = null;
-        renderDone("Saved & Approved", `Saved "${title}" to KeePass and granted to this thread. You can close this tab.`);
-        try { window.close(); } catch {}
+        renderDone(
+          "Saved & Approved",
+          `Saved "${title}" to KeePass and granted to this thread. You can close this tab.`,
+        );
+        try {
+          window.close();
+        } catch {}
       } catch (err) {
         saveBtn.disabled = false;
         statusEl.className = "err";
-        statusEl.textContent = err instanceof Error ? err.message : String(err);
+        statusEl.textContent =
+          err instanceof Error ? err.message : String(err);
       }
     });
 
-    const denyBtn = el("button", { class: "btn danger", type: "button" }, "Deny");
+    const denyBtn = el(
+      "button",
+      { class: "btn danger", type: "button" },
+      "Deny",
+    );
     denyBtn.addEventListener("click", () => void handleDeny());
 
     root.replaceChildren(
-      el("div", { class: "card" },
+      el(
+        "div",
+        { class: "card" },
         el("h1", {}, "Create KeePass entry"),
         renderRequestHeader(),
-        renderTouchIdBanner(),
+        renderDeviceBanners(),
         form,
         statusEl,
-        el("div", { class: "footer" }, denyBtn),
+        el("div", { class: "footer" }, el("span"), denyBtn),
       ),
     );
   }

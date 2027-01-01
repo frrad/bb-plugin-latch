@@ -22,6 +22,7 @@
   },
   "include": [
     "contract.ts",
+    "crypto.ts",
     "host.ts",
     "scrub.ts",
     "server.ts",

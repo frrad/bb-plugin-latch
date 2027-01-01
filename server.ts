@@ -8,10 +8,14 @@ import { z } from "zod";
 import { APPROVE_CLIENT_JS } from "./browser-bundle.generated.js";
 import {
   createConstraintsSchema,
+  deviceRecordSchema,
   hostContract,
   rpcContract,
+  sessionEnvelopeSchema,
   type CreateSpec,
+  type DeviceRecord,
   type PendingRequest,
+  type SessionEnvelope,
 } from "./contract.js";
 import { scrubSecrets } from "./scrub.js";
 
@@ -21,6 +25,8 @@ export type { PendingRequest };
 const REQUESTS_CHANGED = "requests-changed";
 const REQUEST_TIMEOUT_MS = 10 * 60 * 1000; // 10 minutes
 const MAX_LOCAL_STREAM_BYTES = 1024 * 1024;
+const KV_DEVICES = "devices_v1";
+const KV_ENVELOPES = "envelopes_v1";
 
 interface GrantMetadata {
   grantId: string;
@@ -54,6 +60,20 @@ const approveBodySchema = z.object({
 
 const denyBodySchema = z.object({
   requestId: z.string().min(1),
+});
+
+const trustDeviceBodySchema = z.object({
+  deviceId: z.string().min(1).max(128),
+  mac: z.string().min(1).max(256),
+  envelope: sessionEnvelopeSchema.optional(),
+});
+
+const deleteDeviceBodySchema = z.object({
+  deviceId: z.string().min(1).max(128),
+});
+
+const envelopesBodySchema = z.object({
+  envelopes: z.array(sessionEnvelopeSchema).max(32),
 });
 
 function newId(prefix: string): string {
@@ -164,13 +184,13 @@ const APPROVE_HTML = `<!doctype html>
     color-scheme: light dark;
     --bg: #0f1115; --card: #171a21; --border: #2a2f3a;
     --fg: #e8ecf1; --muted: #9aa4b2; --accent: #3b82f6; --accent-hover: #2563eb;
-    --danger: #ef4444; --ok: #22c55e;
+    --danger: #ef4444; --ok: #22c55e; --warn: #f59e0b;
   }
   @media (prefers-color-scheme: light) {
     :root {
       --bg: #f6f7f9; --card: #ffffff; --border: #e2e6ec;
       --fg: #111827; --muted: #6b7280; --accent: #2563eb; --accent-hover: #1d4ed8;
-      --danger: #dc2626; --ok: #16a34a;
+      --danger: #dc2626; --ok: #16a34a; --warn: #d97706;
     }
   }
   * { box-sizing: border-box; }
@@ -201,10 +221,15 @@ const APPROVE_HTML = `<!doctype html>
     font: inherit;
   }
   .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .code-box {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 28px; font-weight: 700; letter-spacing: 0.12em; text-align: center;
+    padding: 14px; border-radius: 10px; border: 1px solid var(--border); background: var(--bg);
+  }
   .btn {
     border: 1px solid var(--border); background: transparent; color: var(--fg);
     border-radius: 8px; padding: 9px 14px; font: inherit; font-weight: 500;
-    cursor: pointer; white-space: nowrap;
+    cursor: pointer; white-space: nowrap; text-decoration: none; text-align: center;
   }
   .btn:disabled { opacity: 0.55; cursor: default; }
   .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
@@ -214,8 +239,11 @@ const APPROVE_HTML = `<!doctype html>
   .btn.danger { border-color: var(--danger); color: var(--danger); }
   .btn.link { border: none; padding: 0; color: var(--muted); text-decoration: underline; font-size: 12px; }
   .banner {
-    display: flex; justify-content: space-between; align-items: center; gap: 10px;
+    display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap;
     border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px;
+  }
+  .warn-banner {
+    border: 1px solid var(--warn); border-radius: 8px; padding: 10px 12px; font-size: 13px;
   }
   .entry-card {
     border: 1px solid var(--border); border-radius: 10px; padding: 14px;
@@ -232,7 +260,7 @@ const APPROVE_HTML = `<!doctype html>
   .err { color: var(--danger); margin: 0; font-size: 13px; }
   .ok { color: var(--ok); }
   hr { border: none; border-top: 1px solid var(--border); margin: 2px 0; }
-  .footer { display: flex; justify-content: flex-end; }
+  .footer { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
 </style>
 </head>
 <body>
@@ -256,6 +284,38 @@ export default async function plugin(bb: BbPluginApi) {
 
   const pendingRequests = new Map<string, PendingRequestInternal>();
   const grants = new Map<string, GrantInternal>();
+
+  // ── Persistent encrypted device records & 24h envelopes (kv) ──────────
+
+  async function readDevices(): Promise<DeviceRecord[]> {
+    const raw = (await bb.storage.kv.get<unknown>(KV_DEVICES)) ?? [];
+    const parsed = z.array(deviceRecordSchema).safeParse(raw);
+    return parsed.success ? parsed.data : [];
+  }
+
+  async function writeDevices(devices: DeviceRecord[]): Promise<void> {
+    await bb.storage.kv.set(KV_DEVICES, devices);
+  }
+
+  async function readLiveEnvelopes(): Promise<SessionEnvelope[]> {
+    const raw = (await bb.storage.kv.get<unknown>(KV_ENVELOPES)) ?? [];
+    const parsed = z.array(sessionEnvelopeSchema).safeParse(raw);
+    if (!parsed.success) return [];
+    const now = Date.now();
+    const live = parsed.data.filter((env) => env.expiresAt > now);
+    if (live.length !== parsed.data.length) {
+      await bb.storage.kv.set(KV_ENVELOPES, live);
+    }
+    return live;
+  }
+
+  async function writeEnvelopes(envelopes: SessionEnvelope[]): Promise<void> {
+    const now = Date.now();
+    await bb.storage.kv.set(
+      KV_ENVELOPES,
+      envelopes.filter((env) => env.expiresAt > now),
+    );
+  }
 
   function publishRequestsChanged(threadId: string) {
     bb.realtime.publish(REQUESTS_CHANGED, { threadId });
@@ -391,10 +451,10 @@ export default async function plugin(bb: BbPluginApi) {
     },
   });
 
-  // ── HTTP routes for Safari/Chrome Touch ID approval page ──────────────
+  // ── HTTP routes for browser Touch ID / Fingerprint approval & enroll ──
 
-  bb.http.route("GET", "/approve", () => {
-    return new Response(APPROVE_HTML, {
+  const serveHtml = () =>
+    new Response(APPROVE_HTML, {
       headers: {
         "Content-Type": "text/html; charset=utf-8",
         "Cache-Control": "no-store",
@@ -402,7 +462,9 @@ export default async function plugin(bb: BbPluginApi) {
           "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'self'",
       },
     });
-  });
+
+  bb.http.route("GET", "/approve", serveHtml);
+  bb.http.route("GET", "/enroll", serveHtml);
 
   bb.http.route("GET", "/approve.js", () => {
     return new Response(APPROVE_CLIENT_JS, {
@@ -411,6 +473,73 @@ export default async function plugin(bb: BbPluginApi) {
         "Cache-Control": "no-store",
       },
     });
+  });
+
+  bb.http.route("GET", "/devices", async (c) => {
+    const [devices, envelopes] = await Promise.all([
+      readDevices(),
+      readLiveEnvelopes(),
+    ]);
+    return c.json({ devices, envelopes }, 200, { "Cache-Control": "no-store" });
+  });
+
+  bb.http.route("POST", "/devices/register", async (c) => {
+    const parsed = deviceRecordSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) {
+      return c.text(`Invalid device record: ${parsed.error.issues[0]?.message}`, 400);
+    }
+    const devices = await readDevices();
+    const filtered = devices.filter((d) => d.deviceId !== parsed.data.deviceId);
+    if (filtered.length >= 32) {
+      return c.text("Maximum enrolled devices reached (32).", 400);
+    }
+    filtered.push(parsed.data);
+    await writeDevices(filtered);
+    return c.json({ ok: true, deviceId: parsed.data.deviceId });
+  });
+
+  bb.http.route("POST", "/devices/trust", async (c) => {
+    const parsed = trustDeviceBodySchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) {
+      return c.text(`Invalid trust payload: ${parsed.error.issues[0]?.message}`, 400);
+    }
+    const devices = await readDevices();
+    const target = devices.find((d) => d.deviceId === parsed.data.deviceId);
+    if (!target) return c.text("Device not found.", 404);
+    target.mac = parsed.data.mac;
+    await writeDevices(devices);
+
+    if (parsed.data.envelope) {
+      const envs = await readLiveEnvelopes();
+      const next = envs.filter((e) => e.deviceId !== parsed.data.deviceId);
+      next.push(parsed.data.envelope);
+      await writeEnvelopes(next);
+    }
+    return c.json({ ok: true });
+  });
+
+  bb.http.route("POST", "/devices/delete", async (c) => {
+    const parsed = deleteDeviceBodySchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.text("Invalid payload.", 400);
+    const devices = await readDevices();
+    await writeDevices(devices.filter((d) => d.deviceId !== parsed.data.deviceId));
+    const envs = await readLiveEnvelopes();
+    await writeEnvelopes(envs.filter((e) => e.deviceId !== parsed.data.deviceId));
+    return c.json({ ok: true });
+  });
+
+  bb.http.route("POST", "/envelopes", async (c) => {
+    const parsed = envelopesBodySchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) {
+      return c.text(`Invalid envelopes payload: ${parsed.error.issues[0]?.message}`, 400);
+    }
+    const envs = await readLiveEnvelopes();
+    const byId = new Map(envs.map((e) => [e.deviceId, e]));
+    for (const env of parsed.data.envelopes) {
+      byId.set(env.deviceId, env);
+    }
+    await writeEnvelopes([...byId.values()]);
+    return c.json({ ok: true, count: parsed.data.envelopes.length });
   });
 
   bb.http.route("GET", "/request", async (c) => {
@@ -426,12 +555,18 @@ export default async function plugin(bb: BbPluginApi) {
       return c.text(err instanceof Error ? err.message : String(err), 500);
     }
     try {
-      const buf = await readFile(kdbxPath);
+      const [buf, devices, envelopes] = await Promise.all([
+        readFile(kdbxPath),
+        readDevices(),
+        readLiveEnvelopes(),
+      ]);
       return c.json(
         {
           request: pending.public,
           kdbxBase64: buf.toString("base64"),
           kdbxSha256: sha256Hex(buf),
+          devices,
+          envelopes,
         },
         200,
         { "Cache-Control": "no-store" },

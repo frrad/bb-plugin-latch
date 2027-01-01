@@ -29,6 +29,32 @@ export const pendingRequestSchema = z.object({
 });
 export type PendingRequest = z.infer<typeof pendingRequestSchema>;
 
+export const wrappedKeySchema = z.object({
+  iv: z.string().min(1),
+  ciphertext: z.string().min(1),
+});
+
+export const deviceRecordSchema = z.object({
+  deviceId: z.string().min(1).max(128),
+  label: z.string().min(1).max(120),
+  credentialId: z.string().min(1).max(1024),
+  prfSalt: z.string().min(1).max(256),
+  publicKeyJwk: z.record(z.string(), z.unknown()),
+  wrappedPrivateKey: wrappedKeySchema,
+  mac: z.string().min(1).max(256).nullable(),
+  createdAt: z.number(),
+});
+export type DeviceRecord = z.infer<typeof deviceRecordSchema>;
+
+export const sessionEnvelopeSchema = z.object({
+  deviceId: z.string().min(1).max(128),
+  wrappedAesKey: z.string().min(1),
+  iv: z.string().min(1),
+  ciphertext: z.string().min(1),
+  expiresAt: z.number(),
+});
+export type SessionEnvelope = z.infer<typeof sessionEnvelopeSchema>;
+
 export const rpcContract = defineRpcContract({
   pending_list: {
     input: z.object({ threadId: z.string().min(1) }),
