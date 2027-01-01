@@ -34,7 +34,8 @@
     "build:browser": "node scripts/build-browser.mjs",
     "prepublishOnly": "npm run build:browser && bb plugin build",
     "typecheck": "tsc --noEmit",
-    "test": "node --test test/*.test.mjs"
+    "test": "node --test test/*.test.mjs",
+    "lint": "oxlint --react-plugin --deny-warnings --ignore-pattern browser-bundle.generated.ts ."
   },
   "engines": {
     "bb": ">=0.52",
@@ -62,6 +63,7 @@
   },
   "devDependencies": {
     "@get-bb/plugin-sdk": "0.6.343",
+    "@types/better-sqlite3": "^9.6.0",
     "@types/node": "^22.0.0",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
@@ -71,6 +73,7 @@
     "hash-wasm": "^4.13.0",
     "hono": "^4.11.9",
     "kdbxweb": "^2.1.1",
+    "oxlint": "^1.100.0",
     "tailwind-merge": "^3.7.3",
     "typescript": "^5.7.0"
   }
