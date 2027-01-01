@@ -11,6 +11,8 @@ import type { PendingRequest, rpcContract } from "./contract";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 
+const autoOpenedRequestIds = new Set<string>();
+
 function LatchPendingCard({ threadId }: { threadId: string }) {
   const pluginId = experimental_usePluginId();
   const rpc = useRpc<typeof rpcContract>();
@@ -47,6 +49,17 @@ function LatchPendingCard({ threadId }: { threadId: string }) {
       refetch();
     }
   });
+
+  useEffect(() => {
+    if (requests.length === 0) return;
+    if (document.visibilityState !== "visible") return;
+    for (const req of requests) {
+      if (autoOpenedRequestIds.has(req.id)) continue;
+      autoOpenedRequestIds.add(req.id);
+      const approveUrl = `${window.location.origin}/api/v1/plugins/${encodeURIComponent(pluginId)}/http/approve?id=${encodeURIComponent(req.id)}`;
+      window.open(approveUrl, "_blank", "noopener,noreferrer");
+    }
+  }, [pluginId, requests]);
 
   if (requests.length === 0) return null;
 
