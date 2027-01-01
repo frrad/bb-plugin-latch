@@ -207,6 +207,16 @@ function buildApproveHtml(pluginId: string): string {
     border: 1px solid var(--border); background: var(--bg); color: var(--fg);
     font: inherit;
   }
+  .pw-wrap { position: relative; display: flex; align-items: center; width: 100%; flex: 1; min-width: 0; }
+  .pw-wrap .input { padding-right: 40px; }
+  .pw-toggle {
+    position: absolute; right: 6px; top: 50%; transform: translateY(-50%);
+    border: none; background: transparent; color: var(--muted);
+    padding: 6px; border-radius: 6px; cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center;
+  }
+  .pw-toggle:hover { color: var(--fg); }
+  .pw-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
   .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
   .code-box {
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;

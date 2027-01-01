@@ -433,6 +433,36 @@ function el<K extends keyof HTMLElementTagNameMap>(
   return node;
 }
 
+function createPasswordField(
+  input: HTMLInputElement,
+): HTMLElement {
+  const eyeSvg =
+    '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"/><circle cx="12" cy="12" r="3"/></svg>';
+  const eyeOffSvg =
+    '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49"/><path d="M14.084 14.158a3 3 0 0 1-4.242-4.242"/><path d="M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143"/><path d="m2 2 20 20"/></svg>';
+
+  const toggleBtn = el("button", {
+    class: "pw-toggle",
+    type: "button",
+    "aria-label": "Show password",
+    "aria-pressed": "false",
+    title: "Show password",
+  });
+  toggleBtn.innerHTML = eyeSvg;
+
+  toggleBtn.addEventListener("click", () => {
+    const show = input.type === "password";
+    input.type = show ? "text" : "password";
+    toggleBtn.innerHTML = show ? eyeOffSvg : eyeSvg;
+    const label = show ? "Hide password" : "Show password";
+    toggleBtn.setAttribute("aria-label", label);
+    toggleBtn.setAttribute("aria-pressed", String(show));
+    toggleBtn.setAttribute("title", label);
+  });
+
+  return el("div", { class: "pw-wrap" }, input, toggleBtn);
+}
+
 // ── Dedicated /enroll page (for Android phone — zero master password) ──
 
 async function renderEnrollPage(root: HTMLElement) {
@@ -794,6 +824,7 @@ async function main() {
       autocomplete: "current-password",
       class: "input",
     });
+    const pwField = createPasswordField(pwInput);
     const unlockBtn = el(
       "button",
       {
@@ -803,7 +834,7 @@ async function main() {
       "Unlock with master password",
     );
 
-    const form = el("form", { class: "stack" }, pwInput, unlockBtn);
+    const form = el("form", { class: "stack" }, pwField, unlockBtn);
     form.addEventListener("submit", async (e) => {
       e.preventDefault();
       const pw = pwInput.value;
@@ -1248,17 +1279,7 @@ async function main() {
       type: "password",
       value: generatePassword(spec.constraints),
     });
-
-    const toggleBtn = el(
-      "button",
-      { class: "btn small-btn", type: "button" },
-      "Show",
-    );
-    toggleBtn.addEventListener("click", () => {
-      const show = pwInput.type === "password";
-      pwInput.type = show ? "text" : "password";
-      toggleBtn.textContent = show ? "Hide" : "Show";
-    });
+    const pwField = createPasswordField(pwInput);
 
     const regenBtn = el(
       "button",
@@ -1290,7 +1311,7 @@ async function main() {
         "div",
         { class: "label" },
         el("span", {}, "Generated password"),
-        el("div", { class: "row" }, pwInput, toggleBtn, regenBtn),
+        el("div", { class: "row" }, pwField, regenBtn),
       ),
       saveBtn,
     );
