@@ -868,7 +868,7 @@ export default async function plugin(bb: BbPluginApi) {
         if (!grant) {
           return { exitCode: 1, stderr: `Unknown or expired grant: ${grantId}` };
         }
-        if (ctx.threadId && grant.threadId !== ctx.threadId) {
+        if (!ctx.threadId || grant.threadId !== ctx.threadId) {
           return { exitCode: 1, stderr: `Grant ${grantId} does not belong to this thread.` };
         }
 
