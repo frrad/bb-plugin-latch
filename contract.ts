@@ -15,10 +15,20 @@ export const createConstraintsSchema = z
   );
 export type CreateConstraints = z.infer<typeof createConstraintsSchema>;
 
+export const MAX_TAG_LENGTH = 128;
+export const MAX_TAG_COUNT = 64;
+
+export const tagsSchema = z
+  .array(z.string().trim().min(1).max(MAX_TAG_LENGTH))
+  .max(MAX_TAG_COUNT)
+  .default([]);
+
 export const createSpecSchema = z.object({
   title: z.string().min(1).max(200),
   username: z.string().max(300),
   url: z.string().max(2000).default(""),
+  tags: tagsSchema,
+  hasSuppliedPassword: z.boolean().default(false),
   constraints: createConstraintsSchema,
 });
 export type CreateSpec = z.infer<typeof createSpecSchema>;
