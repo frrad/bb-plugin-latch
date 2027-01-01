@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { argon2d, argon2id } from "hash-wasm";
-import * as kdbxweb from "kdbxweb";
+import kdbxweb from "kdbxweb";
 import {
   decryptEnvelopeWithPrivateKey,
   deviceVerificationCode,

@@ -29,6 +29,7 @@ function LatchPendingCard({ threadId }: { threadId: string }) {
   }, [rpc, threadId]);
 
   useEffect(() => {
+    // oxlint-disable-next-line react/set-state-in-effect -- Clear the previous thread's requests before refetching.
     setRequests([]);
     refetch();
   }, [refetch]);

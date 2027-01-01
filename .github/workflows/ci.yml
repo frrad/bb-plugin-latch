@@ -1,0 +1,88 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  BB_CLI_PACKAGE: bb-app@0.52.0
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+      - name: Verify the committed approval browser bundle
+        run: |
+          npm run build:browser
+          git diff --exit-code -- browser-bundle.generated.ts
+      - run: npm run typecheck
+      - run: npm run lint
+      - run: npm test
+      - name: Build BB plugin bundles
+        run: npm exec --yes --package="$BB_CLI_PACKAGE" -- bb plugin build
+      - name: Check BB Marketplace listing metadata
+        run: npm exec --yes --package="$BB_CLI_PACKAGE" -- bb plugin publish --check
+
+  git-install:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Verify the production-only Git install build
+        run: |
+          npm ci --omit=dev --omit=optional --ignore-scripts
+          npm exec --yes --package="$BB_CLI_PACKAGE" -- bb plugin build
+
+  release:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [check, git-install]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: latch-release
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Create a GitHub Release for an untagged version
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          version=$(node -p "require('./package.json').version")
+          if [[ ! "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
+            echo "Invalid release version in package.json: $version" >&2
+            exit 1
+          fi
+
+          tag="v$version"
+          if git ls-remote --exit-code --refs origin "refs/tags/$tag"; then
+            echo "Tag $tag already exists."
+            exit 0
+          else
+            status=$?
+            if [[ "$status" -ne 2 ]]; then
+              exit "$status"
+            fi
+          fi
+
+          release_flags=()
+          if [[ "$version" == *-* ]]; then
+            release_flags+=(--prerelease)
+          fi
+          gh release create "$tag" --target "$GITHUB_SHA" --title "$tag" --generate-notes "${release_flags[@]}"
