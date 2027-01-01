@@ -282,6 +282,17 @@ function buildApproveHtml(pluginId: string): string {
   .small { font-size: 13px; }
   .err { color: var(--danger); margin: 0; font-size: 13px; }
   .ok { color: var(--ok); }
+  .diag-box {
+    border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px;
+    background: var(--bg);
+  }
+  .diag-box summary { cursor: pointer; font-size: 12px; font-weight: 600; color: var(--muted); }
+  .diag-body { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
+  .diag-pre {
+    margin: 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11px; line-height: 1.45; color: var(--muted);
+    white-space: pre-wrap; word-break: break-word; overflow-x: auto;
+  }
   hr { border: none; border-top: 1px solid var(--border); margin: 2px 0; }
   .footer { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
 </style>

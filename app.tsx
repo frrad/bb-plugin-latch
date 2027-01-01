@@ -10,6 +10,7 @@ import {
 import type { PendingRequest, rpcContract } from "./contract";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import { isAndroidNonChrome, preferAndroidChromeUrl } from "@/lib/android-intent";
 
 const autoOpenedRequestIds = new Set<string>();
 
@@ -58,16 +59,20 @@ function LatchPendingCard({ threadId }: { threadId: string }) {
       if (autoOpenedRequestIds.has(req.id)) continue;
       autoOpenedRequestIds.add(req.id);
       const approveUrl = `${window.location.origin}/api/v1/plugins/${encodeURIComponent(pluginId)}/http/approve?id=${encodeURIComponent(req.id)}`;
-      window.open(approveUrl, "_blank", "noopener,noreferrer");
+      const openUrl = preferAndroidChromeUrl(approveUrl);
+      window.open(openUrl, "_blank", "noopener,noreferrer");
     }
   }, [pluginId, requests]);
 
   if (requests.length === 0) return null;
 
+  const preferChrome = isAndroidNonChrome(navigator.userAgent);
+
   return (
     <div className="flex flex-col gap-2 pb-1">
       {requests.map((req) => {
         const approveUrl = `${window.location.origin}/api/v1/plugins/${encodeURIComponent(pluginId)}/http/approve?id=${encodeURIComponent(req.id)}`;
+        const openUrl = preferAndroidChromeUrl(approveUrl);
         const summary =
           req.kind === "read"
             ? `Search "${req.query ?? ""}"`
@@ -93,7 +98,12 @@ function LatchPendingCard({ threadId }: { threadId: string }) {
             </div>
             <div className="flex items-center gap-1.5">
               <Button asChild size="sm">
-                <a href={approveUrl} target="_blank" rel="noopener noreferrer">
+                <a
+                  href={openUrl}
+                  {...(preferChrome
+                    ? {}
+                    : { target: "_blank", rel: "noopener noreferrer" })}
+                >
                   Approve in Browser
                 </a>
               </Button>
