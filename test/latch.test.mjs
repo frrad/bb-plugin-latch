@@ -19,6 +19,11 @@ import {
   wrapPrivateKeyWithPrf,
 } from "../crypto.ts";
 import { execCommand } from "../exec.ts";
+import {
+  buildAndroidChromeIntentUrl,
+  isAndroidNonChrome,
+  preferAndroidChromeUrl,
+} from "../lib/android-intent.ts";
 import { scrubSecrets } from "../scrub.ts";
 
 kdbxweb.CryptoEngine.setArgon2Impl(
@@ -248,4 +253,34 @@ test("multi-device PRF key wrapping, 64-bit Argon2id code, HMAC trust, rogue/lab
     () => decryptEnvelopeWithPrivateKey(expiredEnvelope, unwrappedPriv),
     /24h session expired/i,
   );
+});
+
+test("Android Chrome intent URI targets Chrome on Android Firefox/WebView and leaves Chrome/desktop untouched", () => {
+  const androidFirefox =
+    "Mozilla/5.0 (Android 14; Mobile; rv:136.0) Gecko/136.0 Firefox/136.0";
+  const androidWebView =
+    "Mozilla/5.0 (Linux; Android 14; HiBreak Pro Build/UP1A; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/131.0.0.0 Mobile Safari/537.36";
+  const androidChrome =
+    "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36";
+  const macFirefox =
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:136.0) Gecko/20100101 Firefox/136.0";
+  const iosSafari =
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1";
+
+  assert.equal(isAndroidNonChrome(androidFirefox), true);
+  assert.equal(isAndroidNonChrome(androidWebView), true);
+  assert.equal(isAndroidNonChrome(androidChrome), false);
+  assert.equal(isAndroidNonChrome(macFirefox), false);
+  assert.equal(isAndroidNonChrome(iosSafari), false);
+
+  const url = "https://frrad.getbb.app/api/v1/plugins/latch/http/approve?id=req_123";
+  const expectedIntent =
+    `intent://frrad.getbb.app/api/v1/plugins/latch/http/approve?id=req_123#Intent;scheme=https;package=com.android.chrome;S.browser_fallback_url=${encodeURIComponent(url)};end`;
+
+  assert.equal(buildAndroidChromeIntentUrl(url), expectedIntent);
+  assert.equal(preferAndroidChromeUrl(url, androidFirefox), expectedIntent);
+  assert.equal(preferAndroidChromeUrl(url, androidWebView), expectedIntent);
+  assert.equal(preferAndroidChromeUrl(url, androidChrome), url);
+  assert.equal(preferAndroidChromeUrl(url, macFirefox), url);
+  assert.equal(preferAndroidChromeUrl(url, iosSafari), url);
 });

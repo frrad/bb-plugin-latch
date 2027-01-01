@@ -20,6 +20,10 @@ import {
   wrapPrivateKeyWithPrf,
 } from "../crypto.js";
 import {
+  buildAndroidChromeIntentUrl,
+  isAndroidNonChrome,
+} from "../lib/android-intent.js";
+import {
   MAX_TAG_COUNT,
   MAX_TAG_LENGTH,
   collectVault,
@@ -133,6 +137,115 @@ async function postJson(path: string, body: unknown): Promise<Response> {
 
 // ── WebAuthn PRF helpers ───────────────────────────────────────────────
 
+type PublicKeyCredentialWithCaps = typeof PublicKeyCredential & {
+  getClientCapabilities?: () => Promise<Record<string, boolean>>;
+};
+
+class WebAuthnDiagnosticError extends Error {
+  diagnostics: string;
+  constructor(message: string, diagnostics: string) {
+    super(message);
+    this.name = "WebAuthnDiagnosticError";
+    this.diagnostics = diagnostics;
+  }
+}
+
+function sanitizeForDiagnostics(value: unknown): unknown {
+  if (value instanceof ArrayBuffer) {
+    return `<ArrayBuffer ${value.byteLength}B>`;
+  }
+  if (ArrayBuffer.isView(value)) {
+    return `<${value.constructor.name} ${value.byteLength}B>`;
+  }
+  if (Array.isArray(value)) {
+    return value.map(sanitizeForDiagnostics);
+  }
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value)) {
+      out[k] = sanitizeForDiagnostics(v);
+    }
+    return out;
+  }
+  return value;
+}
+
+async function collectWebAuthnDiagnostics(context: {
+  stage: "create" | "get";
+  credential?: PublicKeyCredential | null;
+  extensionResults?: unknown;
+  error?: unknown;
+}): Promise<string> {
+  const pkc =
+    typeof PublicKeyCredential !== "undefined"
+      ? (PublicKeyCredential as PublicKeyCredentialWithCaps)
+      : null;
+
+  let platformAuthenticatorAvailable: boolean | string = "unavailable";
+  if (
+    pkc &&
+    typeof pkc.isUserVerifyingPlatformAuthenticatorAvailable === "function"
+  ) {
+    try {
+      platformAuthenticatorAvailable =
+        await pkc.isUserVerifyingPlatformAuthenticatorAvailable();
+    } catch (e) {
+      platformAuthenticatorAvailable = `error: ${e instanceof Error ? e.message : String(e)}`;
+    }
+  }
+
+  let clientCapabilities: Record<string, boolean> | string = "unsupported";
+  if (pkc && typeof pkc.getClientCapabilities === "function") {
+    try {
+      clientCapabilities = await pkc.getClientCapabilities();
+    } catch (e) {
+      clientCapabilities = `error: ${e instanceof Error ? e.message : String(e)}`;
+    }
+  }
+
+  const cred = context.credential;
+  const response = cred?.response as
+    | (AuthenticatorResponse & { getTransports?: () => string[] })
+    | undefined;
+  let transports: string[] | undefined;
+  if (response && typeof response.getTransports === "function") {
+    try {
+      transports = response.getTransports();
+    } catch {
+      transports = undefined;
+    }
+  }
+
+  const diag: Record<string, unknown> = {
+    stage: context.stage,
+    userAgent: navigator.userAgent,
+    isSecureContext: window.isSecureContext,
+    rpId: location.hostname,
+    platformAuthenticatorAvailable,
+    clientCapabilities,
+  };
+
+  if (cred) {
+    diag.authenticatorAttachment = cred.authenticatorAttachment ?? null;
+    if (transports) diag.transports = transports;
+  }
+
+  if (context.extensionResults !== undefined) {
+    diag.clientExtensionResults = sanitizeForDiagnostics(
+      context.extensionResults,
+    );
+  }
+
+  if (context.error !== undefined) {
+    diag.error =
+      context.error instanceof Error
+        ? { name: context.error.name, message: context.error.message }
+        : String(context.error);
+  }
+
+  return JSON.stringify(diag, null, 2);
+}
+
 async function createPasskeyAndPrf(): Promise<{
   credentialId: string;
   prfSalt: Uint8Array<ArrayBuffer>;
@@ -176,8 +289,14 @@ async function createPasskeyAndPrf(): Promise<{
   if (ext?.prf?.enabled) {
     return { credentialId, prfSalt, prfOutput: null };
   }
-  throw new Error(
+  const diagnostics = await collectWebAuthnDiagnostics({
+    stage: "create",
+    credential: created,
+    extensionResults: ext,
+  });
+  throw new WebAuthnDiagnosticError(
     "This browser/authenticator does not support the WebAuthn PRF extension.",
+    diagnostics,
   );
 }
 
@@ -203,7 +322,15 @@ async function evalPasskeyPrf(
   };
   const prfFirst = ext?.prf?.results?.first;
   if (!prfFirst) {
-    throw new Error("Authenticator did not return a PRF key.");
+    const diagnostics = await collectWebAuthnDiagnostics({
+      stage: "get",
+      credential: assertion,
+      extensionResults: ext,
+    });
+    throw new WebAuthnDiagnosticError(
+      "Authenticator did not return a PRF key.",
+      diagnostics,
+    );
   }
   return prfFirst;
 }
@@ -391,22 +518,80 @@ function createPasswordField(
   return el("div", { class: "pw-wrap" }, input, toggleBtn);
 }
 
+function createDiagnosticsBox(diagnostics: string): HTMLElement {
+  const copyBtn = el(
+    "button",
+    { class: "btn small-btn", type: "button" },
+    "Copy diagnostics",
+  );
+  copyBtn.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(diagnostics);
+      copyBtn.textContent = "Copied";
+    } catch {
+      copyBtn.textContent = "Copy failed";
+    }
+    setTimeout(() => {
+      copyBtn.textContent = "Copy diagnostics";
+    }, 1500);
+  });
+
+  return el(
+    "details",
+    { class: "diag-box", open: "" },
+    el("summary", {}, "WebAuthn diagnostics"),
+    el(
+      "div",
+      { class: "diag-body" },
+      el("pre", { class: "diag-pre" }, diagnostics),
+      el("div", { class: "row" }, copyBtn),
+    ),
+  );
+}
+
+function renderOpenInChromeBanner(): HTMLElement | null {
+  if (!isAndroidNonChrome(navigator.userAgent)) return null;
+  return el(
+    "div",
+    { class: "banner" },
+    el(
+      "span",
+      { class: "muted small" },
+      "Chrome is recommended on Android for fingerprint/PRF support.",
+    ),
+    el(
+      "a",
+      {
+        class: "btn primary small-btn",
+        href: buildAndroidChromeIntentUrl(location.href),
+      },
+      "Open in Chrome",
+    ),
+  );
+}
+
 // ── Dedicated /enroll page (for Android phone — zero master password) ──
 
 async function renderEnrollPage(root: HTMLElement) {
   if (!hasWebAuthn()) {
+    const diagnostics = await collectWebAuthnDiagnostics({
+      stage: "create",
+      error: new Error("WebAuthn unavailable"),
+    });
     root.replaceChildren(
       el(
         "div",
         { class: "card" },
         el("h1", {}, "Enroll this device"),
         el("p", { class: "err" }, "WebAuthn requires HTTPS and a supported browser."),
+        createDiagnosticsBox(diagnostics),
       ),
     );
     return;
   }
 
   const statusEl = el("p", { class: "err" });
+  const diagSlot = el("div", { hidden: "" });
   const labelInput = el("input", {
     class: "input",
     value: defaultDeviceLabel(),
@@ -427,6 +612,9 @@ async function renderEnrollPage(root: HTMLElement) {
     enrollBtn.disabled = true;
     statusEl.className = "muted";
     statusEl.textContent = "Waiting for biometric prompt…";
+    diagSlot.replaceChildren();
+    diagSlot.hidden = true;
+    const stage: "create" | "get" = pendingSecondTap ? "get" : "create";
     try {
       const label = labelInput.value.trim() || defaultDeviceLabel();
       let credentialId: string;
@@ -485,6 +673,12 @@ async function renderEnrollPage(root: HTMLElement) {
       enrollBtn.disabled = false;
       statusEl.className = "err";
       statusEl.textContent = err instanceof Error ? err.message : String(err);
+      const diagnostics =
+        err instanceof WebAuthnDiagnosticError
+          ? err.diagnostics
+          : await collectWebAuthnDiagnostics({ stage, error: err });
+      diagSlot.replaceChildren(createDiagnosticsBox(diagnostics));
+      diagSlot.hidden = false;
     }
   });
 
@@ -493,6 +687,7 @@ async function renderEnrollPage(root: HTMLElement) {
       "div",
       { class: "card" },
       el("h1", {}, "Enroll this device"),
+      renderOpenInChromeBanner(),
       el(
         "p",
         { class: "muted small" },
@@ -501,6 +696,7 @@ async function renderEnrollPage(root: HTMLElement) {
       el("label", { class: "label" }, "Device label", labelInput),
       enrollBtn,
       statusEl,
+      diagSlot,
     ),
   );
 }
@@ -676,6 +872,7 @@ async function main() {
       { class: "card" },
       el("h1", {}, "Latch"),
       renderRequestHeader(),
+      !canBiometric ? renderOpenInChromeBanner() : null,
     );
 
     let triggerAutoBiometric: (() => void) | null = null;
@@ -1027,6 +1224,7 @@ async function main() {
     ) {
       hasContent = true;
       const banner = el("div", { class: "banner" });
+      const bannerDiagSlot = el("div", { style: "width: 100%", hidden: "" });
       const msg = el(
         "span",
         { class: "small" },
@@ -1045,6 +1243,9 @@ async function main() {
       btn.addEventListener("click", async () => {
         if (!unlockedPassword || !vaultRootUuid) return;
         btn.disabled = true;
+        bannerDiagSlot.replaceChildren();
+        bannerDiagSlot.hidden = true;
+        const stage: "create" | "get" = pendingSecondTap ? "get" : "create";
         try {
           let credentialId: string;
           let prfSalt: Uint8Array<ArrayBuffer>;
@@ -1089,10 +1290,16 @@ async function main() {
           btn.disabled = false;
           msg.textContent = err instanceof Error ? err.message : String(err);
           msg.className = "err small";
+          const diagnostics =
+            err instanceof WebAuthnDiagnosticError
+              ? err.diagnostics
+              : await collectWebAuthnDiagnostics({ stage, error: err });
+          bannerDiagSlot.replaceChildren(createDiagnosticsBox(diagnostics));
+          bannerDiagSlot.hidden = false;
         }
       });
 
-      banner.append(msg, btn);
+      banner.append(msg, btn, bannerDiagSlot);
       container.append(banner);
     }
 

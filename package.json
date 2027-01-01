@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-latch",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "type": "module",
   "description": "Session-scoped KeePass credential approval with client-side decryption, Touch ID / Android fingerprint, and exec-only secret injection.",
   "keywords": [
@@ -24,6 +24,7 @@
     "crypto.ts",
     "exec.ts",
     "host.ts",
+    "lib/android-intent.ts",
     "lib/utils.ts",
     "scrub.ts",
     "server.ts",
