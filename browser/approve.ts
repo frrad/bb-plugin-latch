@@ -742,13 +742,18 @@ async function main() {
       renderRequestHeader(),
     );
 
+    let triggerAutoBiometric: (() => void) | null = null;
+
     if (canBiometric && myDevice && myEnvelope) {
       const bioBtn = el(
         "button",
         { class: "btn primary big", type: "button" },
         `Unlock with Biometrics (${myDevice.label})`,
       );
-      bioBtn.addEventListener("click", async () => {
+      let bioInFlight = false;
+      const runBiometricUnlock = async (auto: boolean) => {
+        if (bioInFlight) return;
+        bioInFlight = true;
         bioBtn.disabled = true;
         statusEl.className = "muted";
         statusEl.textContent = "Waiting for biometric prompt…";
@@ -761,12 +766,49 @@ async function main() {
           unlockedViaBiometric = true;
           renderUnlocked();
         } catch (err) {
+          bioInFlight = false;
           bioBtn.disabled = false;
-          statusEl.className = "err";
-          statusEl.textContent =
-            err instanceof Error ? err.message : String(err);
+          const errName =
+            err && typeof err === "object" && "name" in err
+              ? String((err as { name: unknown }).name)
+              : "";
+          if (
+            auto &&
+            (errName === "NotAllowedError" || errName === "AbortError")
+          ) {
+            statusEl.className = "muted";
+            statusEl.textContent = "";
+          } else {
+            statusEl.className = "err";
+            statusEl.textContent =
+              err instanceof Error ? err.message : String(err);
+          }
         }
+      };
+
+      bioBtn.addEventListener("click", () => {
+        void runBiometricUnlock(false);
       });
+
+      if (!errorMsg) {
+        triggerAutoBiometric = () => {
+          const start = () => {
+            if (db) return;
+            void runBiometricUnlock(true);
+          };
+          if (document.visibilityState === "visible") {
+            start();
+          } else {
+            const onVis = () => {
+              if (document.visibilityState === "visible") {
+                document.removeEventListener("visibilitychange", onVis);
+                start();
+              }
+            };
+            document.addEventListener("visibilitychange", onVis);
+          }
+        };
+      }
 
       card.append(
         bioBtn,
@@ -881,7 +923,11 @@ async function main() {
       el("div", { class: "footer" }, enrollLink, denyBtn),
     );
     root.replaceChildren(card);
-    if (!canBiometric) pwInput.focus();
+    if (triggerAutoBiometric) {
+      triggerAutoBiometric();
+    } else if (!canBiometric) {
+      pwInput.focus();
+    }
   }
 
   function renderDeviceBanners(): HTMLElement | null {
