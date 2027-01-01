@@ -1,6 +1,13 @@
 import { createHash, randomBytes } from "node:crypto";
-import { spawn } from "node:child_process";
-import { access, readFile, rename, writeFile } from "node:fs/promises";
+import type { ChildProcess } from "node:child_process";
+import {
+  access,
+  open,
+  readFile,
+  realpath,
+  rename,
+  unlink,
+} from "node:fs/promises";
 import { constants as fsConstants } from "node:fs";
 import { dirname, join } from "node:path";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
@@ -10,6 +17,7 @@ import {
   createConstraintsSchema,
   deviceRecordSchema,
   hostContract,
+  registerDeviceInputSchema,
   rpcContract,
   sessionEnvelopeSchema,
   type CreateSpec,
@@ -17,16 +25,39 @@ import {
   type PendingRequest,
   type SessionEnvelope,
 } from "./contract.js";
-import { scrubSecrets } from "./scrub.js";
+import { execCommand, terminateProcessTree } from "./exec.js";
 
 export { rpcContract };
 export type { PendingRequest };
 
 const REQUESTS_CHANGED = "requests-changed";
 const REQUEST_TIMEOUT_MS = 10 * 60 * 1000; // 10 minutes
-const MAX_LOCAL_STREAM_BYTES = 1024 * 1024;
+const MASTER_PASSWORD_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+const MAX_KDBX_BYTES = 50 * 1024 * 1024; // 50 MiB
 const KV_DEVICES = "devices_v1";
 const KV_ENVELOPES = "envelopes_v1";
+
+// KDBX signature 1 (0x9AA2D903 LE) + signature 2 (KDBX 3/4: 0xB54BFB67, KDBX 2: 0xB54BFB65)
+const KDBX_SIG1 = Buffer.from([0x03, 0xd9, 0xa2, 0x9a]);
+const KDBX_SIG2_V34 = Buffer.from([0x67, 0xfb, 0x4b, 0xb5]);
+const KDBX_SIG2_V2 = Buffer.from([0x65, 0xfb, 0x4b, 0xb5]);
+
+const BLOCKED_ENV_NAMES = new Set([
+  "PATH",
+  "HOME",
+  "USER",
+  "SHELL",
+  "IFS",
+  "ENV",
+  "BASH_ENV",
+  "PROMPT_COMMAND",
+  "NODE_OPTIONS",
+  "PYTHONPATH",
+  "RUBYOPT",
+  "PERL5OPT",
+  "SSL_CERT_FILE",
+  "SSL_CERT_DIR",
+]);
 
 interface GrantMetadata {
   grantId: string;
@@ -77,103 +108,59 @@ const envelopesBodySchema = z.object({
 });
 
 function newId(prefix: string): string {
-  return `${prefix}_${randomBytes(9).toString("base64url")}`;
+  return `${prefix}_${randomBytes(12).toString("base64url")}`;
 }
 
 function sha256Hex(buf: Buffer): string {
   return createHash("sha256").update(buf).digest("hex");
 }
 
-function isValidEnvName(name: string): boolean {
-  return /^[A-Za-z_][A-Za-z0-9_]*$/.test(name);
+function hasValidKdbxMagic(buf: Buffer): boolean {
+  if (buf.length < 32) return false;
+  if (!buf.subarray(0, 4).equals(KDBX_SIG1)) return false;
+  const sig2 = buf.subarray(4, 8);
+  return sig2.equals(KDBX_SIG2_V34) || sig2.equals(KDBX_SIG2_V2);
 }
 
-async function execLocal(args: {
-  command: string;
-  args: string[];
-  cwd?: string;
-  env: Record<string, string>;
-  secrets: string[];
-  timeoutMs: number;
-  signal?: AbortSignal;
-}): Promise<{ exitCode: number; stdout: string; stderr: string; truncated: boolean }> {
-  return await new Promise((resolve, reject) => {
-    const child = spawn(args.command, args.args, {
-      cwd: args.cwd,
-      env: { ...process.env, ...args.env },
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    const stdoutChunks: Buffer[] = [];
-    const stderrChunks: Buffer[] = [];
-    let stdoutBytes = 0;
-    let stderrBytes = 0;
-    let truncated = false;
-    let settled = false;
-
-    const killChild = () => {
-      if (child.killed || child.exitCode !== null) return;
-      child.kill("SIGTERM");
-      const force = setTimeout(() => {
-        if (child.exitCode === null) child.kill("SIGKILL");
-      }, 2000);
-      force.unref();
-    };
-    const timer = setTimeout(killChild, args.timeoutMs);
-    timer.unref();
-
-    const onAbort = () => killChild();
-    if (args.signal?.aborted) killChild();
-    else args.signal?.addEventListener("abort", onAbort, { once: true });
-
-    const cleanup = () => {
-      clearTimeout(timer);
-      args.signal?.removeEventListener("abort", onAbort);
-    };
-
-    child.stdout.on("data", (chunk: Buffer) => {
-      if (stdoutBytes >= MAX_LOCAL_STREAM_BYTES) {
-        truncated = true;
-        return;
-      }
-      const rem = MAX_LOCAL_STREAM_BYTES - stdoutBytes;
-      stdoutChunks.push(chunk.length > rem ? chunk.subarray(0, rem) : chunk);
-      stdoutBytes += Math.min(chunk.length, rem);
-      if (chunk.length > rem) truncated = true;
-    });
-    child.stderr.on("data", (chunk: Buffer) => {
-      if (stderrBytes >= MAX_LOCAL_STREAM_BYTES) {
-        truncated = true;
-        return;
-      }
-      const rem = MAX_LOCAL_STREAM_BYTES - stderrBytes;
-      stderrChunks.push(chunk.length > rem ? chunk.subarray(0, rem) : chunk);
-      stderrBytes += Math.min(chunk.length, rem);
-      if (chunk.length > rem) truncated = true;
-    });
-    child.on("error", (err) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      reject(err);
-    });
-    child.on("close", (code, sig) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      const rawOut = Buffer.concat(stdoutChunks).toString("utf8");
-      const rawErr = Buffer.concat(stderrChunks).toString("utf8");
-      const suffix = sig !== null ? `\n[terminated by signal ${sig}]` : "";
-      resolve({
-        exitCode: code ?? 128,
-        stdout: scrubSecrets(rawOut, args.secrets),
-        stderr: scrubSecrets(rawErr + suffix, args.secrets),
-        truncated,
-      });
-    });
-  });
+function isAllowedSecretEnvName(name: string): boolean {
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) return false;
+  const upper = name.toUpperCase();
+  if (BLOCKED_ENV_NAMES.has(upper)) return false;
+  if (
+    upper.startsWith("LD_") ||
+    upper.startsWith("DYLD_") ||
+    upper.startsWith("BB_")
+  ) {
+    return false;
+  }
+  return true;
 }
 
-const APPROVE_HTML = `<!doctype html>
+function parseStrictInt(raw: string): number | null {
+  if (!/^\d+$/.test(raw)) return null;
+  const n = Number.parseInt(raw, 10);
+  return Number.isSafeInteger(n) ? n : null;
+}
+
+function createMutex() {
+  let tail: Promise<void> = Promise.resolve();
+  return async function withLock<T>(fn: () => Promise<T>): Promise<T> {
+    const prev = tail;
+    let release!: () => void;
+    tail = new Promise<void>((res) => {
+      release = res;
+    });
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  };
+}
+
+function buildApproveHtml(pluginId: string): string {
+  return `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
@@ -223,8 +210,9 @@ const APPROVE_HTML = `<!doctype html>
   .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
   .code-box {
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    font-size: 28px; font-weight: 700; letter-spacing: 0.12em; text-align: center;
+    font-size: 20px; font-weight: 700; letter-spacing: 0.08em; text-align: center;
     padding: 14px; border-radius: 10px; border: 1px solid var(--border); background: var(--bg);
+    word-break: break-all;
   }
   .btn {
     border: 1px solid var(--border); background: transparent; color: var(--fg);
@@ -244,6 +232,7 @@ const APPROVE_HTML = `<!doctype html>
   }
   .warn-banner {
     border: 1px solid var(--warn); border-radius: 8px; padding: 10px 12px; font-size: 13px;
+    display: flex; flex-direction: column; gap: 8px;
   }
   .entry-card {
     border: 1px solid var(--border); border-radius: 10px; padding: 14px;
@@ -265,9 +254,10 @@ const APPROVE_HTML = `<!doctype html>
 </head>
 <body>
   <div id="app"><div class="card"><h1>Latch</h1><p class="muted">Loading…</p></div></div>
-  <script src="/api/v1/plugins/latch/http/approve.js"></script>
+  <script src="/api/v1/plugins/${encodeURIComponent(pluginId)}/http/approve.js"></script>
 </body>
 </html>`;
+}
 
 export default async function plugin(bb: BbPluginApi) {
   const settings = bb.settings.define({
@@ -283,7 +273,21 @@ export default async function plugin(bb: BbPluginApi) {
   });
 
   const pendingRequests = new Map<string, PendingRequestInternal>();
+  const approvingIds = new Set<string>();
   const grants = new Map<string, GrantInternal>();
+  const localChildren = new Set<ChildProcess>();
+
+  const withKvLock = createMutex();
+  const withKdbxLock = createMutex();
+  const approveHtml = buildApproveHtml(bb.pluginId);
+
+  function requireOwner(c: Parameters<Parameters<typeof bb.http.route>[2]>[0]): Response | null {
+    const caller = bb.http.experimental_caller(c);
+    if (caller.kind !== "owner") {
+      return c.text("Forbidden: owner session required.", 403);
+    }
+    return null;
+  }
 
   // ── Persistent encrypted device records & 24h envelopes (kv) ──────────
 
@@ -311,9 +315,15 @@ export default async function plugin(bb: BbPluginApi) {
 
   async function writeEnvelopes(envelopes: SessionEnvelope[]): Promise<void> {
     const now = Date.now();
+    const maxExpiresAt = now + MASTER_PASSWORD_TTL_MS + 60_000;
     await bb.storage.kv.set(
       KV_ENVELOPES,
-      envelopes.filter((env) => env.expiresAt > now),
+      envelopes
+        .filter((env) => env.expiresAt > now)
+        .map((env) => ({
+          ...env,
+          expiresAt: Math.min(env.expiresAt, maxExpiresAt),
+        })),
     );
   }
 
@@ -345,16 +355,16 @@ export default async function plugin(bb: BbPluginApi) {
     const trimmed = kdbxPath.trim();
     if (!trimmed) {
       throw new Error(
-        "KeePass database path is not configured. Set it in Settings → Plugins → Latch (or `bb plugin config latch set kdbxPath /path/to/vault.kdbx`).",
+        `KeePass database path is not configured. Set it in Settings → Plugins → Latch (or \`bb plugin config ${bb.pluginId} set kdbxPath /path/to/vault.kdbx\`).`,
       );
     }
     return trimmed;
   }
 
-  async function checkKdbxExists(path: string): Promise<boolean> {
+  async function checkKdbxAccess(path: string, mode: number): Promise<boolean> {
     if (!path) return false;
     try {
-      await access(path, fsConstants.R_OK);
+      await access(path, mode);
       return true;
     } catch {
       return false;
@@ -427,13 +437,12 @@ export default async function plugin(bb: BbPluginApi) {
 
   bb.rpc.register(rpcContract, {
     pending_list: async ({ threadId }) => {
-      const { kdbxPath } = await settings.get();
       const requests: PendingRequest[] = [];
       for (const req of pendingRequests.values()) {
         if (req.public.threadId === threadId) requests.push(req.public);
       }
       requests.sort((a, b) => a.createdAt - b.createdAt);
-      return { requests, kdbxConfigured: kdbxPath.trim().length > 0 };
+      return { requests };
     },
     pending_deny: async ({ requestId }) => {
       const req = pendingRequests.get(requestId);
@@ -441,108 +450,171 @@ export default async function plugin(bb: BbPluginApi) {
       req.reject(new Error("User denied credential request."));
       return { denied: true };
     },
-    status: async () => {
-      const { kdbxPath } = await settings.get();
-      const trimmed = kdbxPath.trim();
-      return {
-        kdbxPath: trimmed,
-        kdbxExists: await checkKdbxExists(trimmed),
-      };
-    },
   });
 
   // ── HTTP routes for browser Touch ID / Fingerprint approval & enroll ──
 
-  const serveHtml = () =>
-    new Response(APPROVE_HTML, {
+  const serveHtml = (c: Parameters<Parameters<typeof bb.http.route>[2]>[0]) => {
+    const denied = requireOwner(c);
+    if (denied) return denied;
+    return new Response(approveHtml, {
       headers: {
         "Content-Type": "text/html; charset=utf-8",
         "Cache-Control": "no-store",
+        "X-Frame-Options": "DENY",
+        "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "no-referrer",
         "Content-Security-Policy":
-          "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'self'",
+          "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
       },
     });
+  };
 
   bb.http.route("GET", "/approve", serveHtml);
   bb.http.route("GET", "/enroll", serveHtml);
 
-  bb.http.route("GET", "/approve.js", () => {
+  bb.http.route("GET", "/approve.js", (c) => {
+    const denied = requireOwner(c);
+    if (denied) return denied;
     return new Response(APPROVE_CLIENT_JS, {
       headers: {
         "Content-Type": "application/javascript; charset=utf-8",
         "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
       },
     });
   });
 
   bb.http.route("GET", "/devices", async (c) => {
-    const [devices, envelopes] = await Promise.all([
-      readDevices(),
-      readLiveEnvelopes(),
-    ]);
-    return c.json({ devices, envelopes }, 200, { "Cache-Control": "no-store" });
+    const denied = requireOwner(c);
+    if (denied) return denied;
+    return withKvLock(async () => {
+      const [devices, envelopes] = await Promise.all([
+        readDevices(),
+        readLiveEnvelopes(),
+      ]);
+      return c.json({ devices, envelopes }, 200, { "Cache-Control": "no-store" });
+    });
   });
 
   bb.http.route("POST", "/devices/register", async (c) => {
-    const parsed = deviceRecordSchema.safeParse(await c.req.json().catch(() => null));
+    const denied = requireOwner(c);
+    if (denied) return denied;
+    const parsed = registerDeviceInputSchema.safeParse(
+      await c.req.json().catch(() => null),
+    );
     if (!parsed.success) {
-      return c.text(`Invalid device record: ${parsed.error.issues[0]?.message}`, 400);
+      return c.text(
+        `Invalid device record: ${parsed.error.issues[0]?.message}`,
+        400,
+      );
     }
-    const devices = await readDevices();
-    const filtered = devices.filter((d) => d.deviceId !== parsed.data.deviceId);
-    if (filtered.length >= 32) {
-      return c.text("Maximum enrolled devices reached (32).", 400);
-    }
-    filtered.push(parsed.data);
-    await writeDevices(filtered);
-    return c.json({ ok: true, deviceId: parsed.data.deviceId });
+    return withKvLock(async () => {
+      const devices = await readDevices();
+      if (devices.length >= 32) {
+        return c.text("Maximum enrolled devices reached (32).", 400);
+      }
+      const record: DeviceRecord = {
+        deviceId: newId("dev"),
+        label: parsed.data.label,
+        credentialId: parsed.data.credentialId,
+        prfSalt: parsed.data.prfSalt,
+        publicKeyJwk: parsed.data.publicKeyJwk,
+        wrappedPrivateKey: parsed.data.wrappedPrivateKey,
+        mac: null,
+        createdAt: Date.now(),
+      };
+      devices.push(record);
+      await writeDevices(devices);
+      return c.json({ ok: true, device: record });
+    });
   });
 
   bb.http.route("POST", "/devices/trust", async (c) => {
-    const parsed = trustDeviceBodySchema.safeParse(await c.req.json().catch(() => null));
+    const denied = requireOwner(c);
+    if (denied) return denied;
+    const parsed = trustDeviceBodySchema.safeParse(
+      await c.req.json().catch(() => null),
+    );
     if (!parsed.success) {
-      return c.text(`Invalid trust payload: ${parsed.error.issues[0]?.message}`, 400);
+      return c.text(
+        `Invalid trust payload: ${parsed.error.issues[0]?.message}`,
+        400,
+      );
     }
-    const devices = await readDevices();
-    const target = devices.find((d) => d.deviceId === parsed.data.deviceId);
-    if (!target) return c.text("Device not found.", 404);
-    target.mac = parsed.data.mac;
-    await writeDevices(devices);
+    return withKvLock(async () => {
+      const devices = await readDevices();
+      const target = devices.find((d) => d.deviceId === parsed.data.deviceId);
+      if (!target) return c.text("Device not found.", 404);
+      target.mac = parsed.data.mac;
+      await writeDevices(devices);
 
-    if (parsed.data.envelope) {
-      const envs = await readLiveEnvelopes();
-      const next = envs.filter((e) => e.deviceId !== parsed.data.deviceId);
-      next.push(parsed.data.envelope);
-      await writeEnvelopes(next);
-    }
-    return c.json({ ok: true });
+      if (parsed.data.envelope) {
+        if (parsed.data.envelope.deviceId !== parsed.data.deviceId) {
+          return c.text("Envelope deviceId mismatch.", 400);
+        }
+        const envs = await readLiveEnvelopes();
+        const next = envs.filter((e) => e.deviceId !== parsed.data.deviceId);
+        next.push(parsed.data.envelope);
+        await writeEnvelopes(next);
+      }
+      return c.json({ ok: true });
+    });
   });
 
   bb.http.route("POST", "/devices/delete", async (c) => {
-    const parsed = deleteDeviceBodySchema.safeParse(await c.req.json().catch(() => null));
+    const denied = requireOwner(c);
+    if (denied) return denied;
+    const parsed = deleteDeviceBodySchema.safeParse(
+      await c.req.json().catch(() => null),
+    );
     if (!parsed.success) return c.text("Invalid payload.", 400);
-    const devices = await readDevices();
-    await writeDevices(devices.filter((d) => d.deviceId !== parsed.data.deviceId));
-    const envs = await readLiveEnvelopes();
-    await writeEnvelopes(envs.filter((e) => e.deviceId !== parsed.data.deviceId));
-    return c.json({ ok: true });
+    return withKvLock(async () => {
+      const devices = await readDevices();
+      await writeDevices(
+        devices.filter((d) => d.deviceId !== parsed.data.deviceId),
+      );
+      const envs = await readLiveEnvelopes();
+      await writeEnvelopes(
+        envs.filter((e) => e.deviceId !== parsed.data.deviceId),
+      );
+      return c.json({ ok: true });
+    });
   });
 
   bb.http.route("POST", "/envelopes", async (c) => {
-    const parsed = envelopesBodySchema.safeParse(await c.req.json().catch(() => null));
+    const denied = requireOwner(c);
+    if (denied) return denied;
+    const parsed = envelopesBodySchema.safeParse(
+      await c.req.json().catch(() => null),
+    );
     if (!parsed.success) {
-      return c.text(`Invalid envelopes payload: ${parsed.error.issues[0]?.message}`, 400);
+      return c.text(
+        `Invalid envelopes payload: ${parsed.error.issues[0]?.message}`,
+        400,
+      );
     }
-    const envs = await readLiveEnvelopes();
-    const byId = new Map(envs.map((e) => [e.deviceId, e]));
-    for (const env of parsed.data.envelopes) {
-      byId.set(env.deviceId, env);
-    }
-    await writeEnvelopes([...byId.values()]);
-    return c.json({ ok: true, count: parsed.data.envelopes.length });
+    return withKvLock(async () => {
+      const devices = await readDevices();
+      const knownIds = new Set(devices.map((d) => d.deviceId));
+      const envs = await readLiveEnvelopes();
+      const byId = new Map(
+        envs.filter((e) => knownIds.has(e.deviceId)).map((e) => [e.deviceId, e]),
+      );
+      let updated = 0;
+      for (const env of parsed.data.envelopes) {
+        if (!knownIds.has(env.deviceId)) continue;
+        byId.set(env.deviceId, env);
+        updated++;
+      }
+      await writeEnvelopes([...byId.values()]);
+      return c.json({ ok: true, count: updated });
+    });
   });
 
   bb.http.route("GET", "/request", async (c) => {
+    const denied = requireOwner(c);
+    if (denied) return denied;
     const id = c.req.query("id") ?? "";
     const pending = pendingRequests.get(id);
     if (!pending) {
@@ -580,65 +652,123 @@ export default async function plugin(bb: BbPluginApi) {
   });
 
   bb.http.route("POST", "/approve", async (c) => {
-    const parsed = approveBodySchema.safeParse(await c.req.json().catch(() => null));
+    const denied = requireOwner(c);
+    if (denied) return denied;
+    const parsed = approveBodySchema.safeParse(
+      await c.req.json().catch(() => null),
+    );
     if (!parsed.success) {
-      return c.text(`Invalid payload: ${parsed.error.issues[0]?.message ?? "bad input"}`, 400);
+      return c.text(
+        `Invalid payload: ${parsed.error.issues[0]?.message ?? "bad input"}`,
+        400,
+      );
     }
     const body = parsed.data;
     const pending = pendingRequests.get(body.requestId);
     if (!pending) {
       return c.text("Request not found or already resolved.", 404);
     }
-
-    if (pending.public.kind === "create") {
-      if (!body.updatedKdbxBase64 || !body.expectedKdbxSha256) {
-        return c.text("Missing updated KeePass database for create request.", 400);
-      }
-      const kdbxPath = await resolveKdbxPath();
-      const currentBuf = await readFile(kdbxPath);
-      const currentSha = sha256Hex(currentBuf);
-      if (currentSha !== body.expectedKdbxSha256) {
-        return c.text(
-          "KeePass database changed on disk while you were editing. Reload this page and try again.",
-          409,
-        );
-      }
-      const nextBuf = Buffer.from(body.updatedKdbxBase64, "base64");
-      if (nextBuf.length < 32) {
-        return c.text("Updated KeePass database payload is invalid.", 400);
-      }
-      const tmpPath = join(
-        dirname(kdbxPath),
-        `.latch-tmp-${randomBytes(8).toString("hex")}.kdbx`,
-      );
-      await writeFile(tmpPath, nextBuf, { mode: 0o600 });
-      await rename(tmpPath, kdbxPath);
+    if (approvingIds.has(body.requestId)) {
+      return c.text("Approval already in progress.", 409);
     }
+    approvingIds.add(body.requestId);
 
-    const grantId = newId("grant");
-    const grant: GrantInternal = {
-      grantId,
-      threadId: pending.public.threadId,
-      title: body.title,
-      username: body.username,
-      url: body.url,
-      password: body.password,
-      createdAt: Date.now(),
-    };
-    grants.set(grantId, grant);
+    try {
+      if (pending.public.kind === "create") {
+        if (!body.updatedKdbxBase64 || !body.expectedKdbxSha256) {
+          return c.text(
+            "Missing updated KeePass database for create request.",
+            400,
+          );
+        }
+        const nextBuf = Buffer.from(body.updatedKdbxBase64, "base64");
+        if (nextBuf.length > MAX_KDBX_BYTES) {
+          return c.text("Updated KeePass database exceeds 50 MiB limit.", 413);
+        }
+        if (!hasValidKdbxMagic(nextBuf)) {
+          return c.text(
+            "Updated KeePass database payload failed KDBX header validation.",
+            400,
+          );
+        }
 
-    pending.resolve({
-      grantId: grant.grantId,
-      title: grant.title,
-      username: grant.username,
-      url: grant.url,
-    });
+        const writeErr = await withKdbxLock(async () => {
+          const configuredPath = await resolveKdbxPath();
+          const targetPath = await realpath(configuredPath);
+          const currentBuf = await readFile(targetPath);
+          const currentSha = sha256Hex(currentBuf);
+          if (currentSha !== body.expectedKdbxSha256) {
+            return {
+              status: 409 as const,
+              message:
+                "KeePass database changed on disk while you were editing. Reload this page and try again.",
+            };
+          }
+          const tmpPath = join(
+            dirname(targetPath),
+            `.latch-tmp-${randomBytes(8).toString("hex")}.kdbx`,
+          );
+          try {
+            const fh = await open(tmpPath, "wx", 0o600);
+            try {
+              await fh.writeFile(nextBuf);
+              await fh.sync();
+            } finally {
+              await fh.close();
+            }
+            await rename(tmpPath, targetPath);
+            return null;
+          } catch (err) {
+            await unlink(tmpPath).catch(() => {});
+            throw err;
+          }
+        });
 
-    return c.json({ ok: true, grantId });
+        if (writeErr) {
+          return c.text(writeErr.message, writeErr.status);
+        }
+      }
+
+      if (!pendingRequests.has(body.requestId)) {
+        return c.text("Request expired or was cancelled.", 404);
+      }
+
+      const grantId = newId("grant");
+      const grant: GrantInternal = {
+        grantId,
+        threadId: pending.public.threadId,
+        title: body.title,
+        username: body.username,
+        url: body.url,
+        password: body.password,
+        createdAt: Date.now(),
+      };
+      grants.set(grantId, grant);
+
+      pending.resolve({
+        grantId: grant.grantId,
+        title: grant.title,
+        username: grant.username,
+        url: grant.url,
+      });
+
+      return c.json({ ok: true, grantId });
+    } catch (err) {
+      return c.text(
+        `Approval failed: ${err instanceof Error ? err.message : String(err)}`,
+        500,
+      );
+    } finally {
+      approvingIds.delete(body.requestId);
+    }
   });
 
   bb.http.route("POST", "/deny", async (c) => {
-    const parsed = denyBodySchema.safeParse(await c.req.json().catch(() => null));
+    const denied = requireOwner(c);
+    if (denied) return denied;
+    const parsed = denyBodySchema.safeParse(
+      await c.req.json().catch(() => null),
+    );
     if (!parsed.success) return c.text("Invalid payload.", 400);
     const pending = pendingRequests.get(parsed.data.requestId);
     if (!pending) return c.text("Request not found.", 404);
@@ -655,16 +785,26 @@ export default async function plugin(bb: BbPluginApi) {
     "  bb latch exec --grant <grant-id> [--password-env <NAME>] [--username-env <NAME>] [--timeout <sec>] -- <command...>",
   ].join("\n");
 
-  async function resolveThreadHostId(threadId: string | undefined): Promise<string | null> {
-    if (!threadId) return null;
-    try {
-      const thread = await bb.sdk.threads.get({ threadId });
-      if (!thread?.environmentId) return null;
-      const env = await bb.sdk.environments.get({ environmentId: thread.environmentId });
-      return env?.hostId ?? null;
-    } catch {
-      return null;
+  /**
+   * Resolves the host for a thread. Returns `null` ONLY for genuinely hostless
+   * threads (no `environmentId`). Throws if SDK lookup fails so we never fail
+   * open to running a remote thread's command on the BB server.
+   */
+  async function resolveThreadHostId(threadId: string): Promise<string | null> {
+    const thread = await bb.sdk.threads.get({ threadId });
+    if (!thread) {
+      throw new Error(`Thread ${threadId} not found.`);
     }
+    if (!thread.environmentId) return null;
+    const env = await bb.sdk.environments.get({
+      environmentId: thread.environmentId,
+    });
+    if (!env || !env.hostId) {
+      throw new Error(
+        `Unable to resolve host for environment ${thread.environmentId}.`,
+      );
+    }
+    return env.hostId;
   }
 
   bb.cli.register({
@@ -673,18 +813,23 @@ export default async function plugin(bb: BbPluginApi) {
     commands: [
       {
         name: "get",
-        summary: "Request a KeePass credential for this thread (returns grantId + cleartext username)",
+        summary:
+          "Request a KeePass credential for this thread (returns grantId + cleartext username)",
         usage: "bb latch get <query> [--reason <text>] [--json]",
       },
       {
         name: "create",
-        summary: "Propose a new KeePass entry with a locally generated password (returns grantId)",
-        usage: "bb latch create --title <title> --username <user> [--url <url>] [--length <n>] [--no-symbols] [--no-numbers] [--no-uppercase] [--no-lowercase] [--reason <text>] [--json]",
+        summary:
+          "Propose a new KeePass entry with a locally generated password (returns grantId)",
+        usage:
+          "bb latch create --title <title> --username <user> [--url <url>] [--length <n>] [--no-symbols] [--no-numbers] [--no-uppercase] [--no-lowercase] [--reason <text>] [--json]",
       },
       {
         name: "exec",
-        summary: "Run a command with an approved grant injected into its environment (password scrubbed from output)",
-        usage: "bb latch exec --grant <grant-id> [--password-env <NAME>] [--username-env <NAME>] [--timeout <sec>] -- <command...>",
+        summary:
+          "Run a command with an approved grant injected into its environment (password scrubbed from output)",
+        usage:
+          "bb latch exec --grant <grant-id> [--password-env <NAME>] [--username-env <NAME>] [--timeout <sec>] -- <command...>",
       },
     ],
     async run(argv, ctx) {
@@ -696,7 +841,10 @@ export default async function plugin(bb: BbPluginApi) {
       if (sub === "get") {
         const threadId = ctx.threadId;
         if (!threadId) {
-          return { exitCode: 1, stderr: "bb latch get must be run inside a BB thread." };
+          return {
+            exitCode: 1,
+            stderr: "bb latch get must be run inside a BB thread.",
+          };
         }
         let reason: string | undefined;
         let json = false;
@@ -704,9 +852,14 @@ export default async function plugin(bb: BbPluginApi) {
         for (let i = 0; i < rest.length; i++) {
           const arg = rest[i];
           if (arg === "--json") json = true;
-          else if (arg === "--reason" && i + 1 < rest.length) reason = rest[++i];
-          else if (arg === "--help" || arg === "-h") return { exitCode: 0, stdout: usage };
-          else if (arg.startsWith("-")) {
+          else if (arg === "--reason") {
+            if (i + 1 >= rest.length) {
+              return { exitCode: 1, stderr: `Missing value for --reason.\n${usage}` };
+            }
+            reason = rest[++i];
+          } else if (arg === "--help" || arg === "-h") {
+            return { exitCode: 0, stdout: usage };
+          } else if (arg.startsWith("-")) {
             return { exitCode: 1, stderr: `Unknown option: ${arg}\n${usage}` };
           } else {
             queryParts.push(arg);
@@ -720,10 +873,16 @@ export default async function plugin(bb: BbPluginApi) {
         try {
           kdbxPath = await resolveKdbxPath();
         } catch (err) {
-          return { exitCode: 1, stderr: err instanceof Error ? err.message : String(err) };
+          return {
+            exitCode: 1,
+            stderr: err instanceof Error ? err.message : String(err),
+          };
         }
-        if (!(await checkKdbxExists(kdbxPath))) {
-          return { exitCode: 1, stderr: `KeePass database not readable at ${kdbxPath}` };
+        if (!(await checkKdbxAccess(kdbxPath, fsConstants.R_OK))) {
+          return {
+            exitCode: 1,
+            stderr: `KeePass database not readable at ${kdbxPath}`,
+          };
         }
         try {
           const grant = await createPendingRequest({
@@ -740,14 +899,20 @@ export default async function plugin(bb: BbPluginApi) {
               : `Approved: ${grant.title}\nGrant ID: ${grant.grantId}\nUsername: ${grant.username}${grant.url ? `\nURL: ${grant.url}` : ""}\nUse with: bb latch exec --grant ${grant.grantId} -- <command>`,
           };
         } catch (err) {
-          return { exitCode: 1, stderr: err instanceof Error ? err.message : String(err) };
+          return {
+            exitCode: 1,
+            stderr: err instanceof Error ? err.message : String(err),
+          };
         }
       }
 
       if (sub === "create") {
         const threadId = ctx.threadId;
         if (!threadId) {
-          return { exitCode: 1, stderr: "bb latch create must be run inside a BB thread." };
+          return {
+            exitCode: 1,
+            stderr: "bb latch create must be run inside a BB thread.",
+          };
         }
         let title = "";
         let username = "";
@@ -763,18 +928,31 @@ export default async function plugin(bb: BbPluginApi) {
         for (let i = 0; i < rest.length; i++) {
           const arg = rest[i];
           if (arg === "--json") json = true;
-          else if (arg === "--title" && i + 1 < rest.length) title = rest[++i];
-          else if (arg === "--username" && i + 1 < rest.length) username = rest[++i];
-          else if (arg === "--url" && i + 1 < rest.length) url = rest[++i];
-          else if (arg === "--reason" && i + 1 < rest.length) reason = rest[++i];
-          else if (arg === "--length" && i + 1 < rest.length) {
-            length = Number.parseInt(rest[++i], 10);
+          else if (arg === "--title" || arg === "--username" || arg === "--url" || arg === "--reason" || arg === "--length") {
+            if (i + 1 >= rest.length) {
+              return { exitCode: 1, stderr: `Missing value for ${arg}.\n${usage}` };
+            }
+            const val = rest[++i];
+            if (arg === "--title") title = val;
+            else if (arg === "--username") username = val;
+            else if (arg === "--url") url = val;
+            else if (arg === "--reason") reason = val;
+            else if (arg === "--length") {
+              const parsedLen = parseStrictInt(val);
+              if (parsedLen === null) {
+                return { exitCode: 1, stderr: `Invalid --length: ${val}` };
+              }
+              length = parsedLen;
+            }
           } else if (arg === "--no-symbols") symbols = false;
           else if (arg === "--no-numbers") numbers = false;
           else if (arg === "--no-uppercase") uppercase = false;
           else if (arg === "--no-lowercase") lowercase = false;
-          else if (arg === "--help" || arg === "-h") return { exitCode: 0, stdout: usage };
-          else return { exitCode: 1, stderr: `Unknown option: ${arg}\n${usage}` };
+          else if (arg === "--help" || arg === "-h") {
+            return { exitCode: 0, stdout: usage };
+          } else {
+            return { exitCode: 1, stderr: `Unknown option: ${arg}\n${usage}` };
+          }
         }
 
         if (!title.trim()) {
@@ -797,10 +975,16 @@ export default async function plugin(bb: BbPluginApi) {
         try {
           kdbxPath = await resolveKdbxPath();
         } catch (err) {
-          return { exitCode: 1, stderr: err instanceof Error ? err.message : String(err) };
+          return {
+            exitCode: 1,
+            stderr: err instanceof Error ? err.message : String(err),
+          };
         }
-        if (!(await checkKdbxExists(kdbxPath))) {
-          return { exitCode: 1, stderr: `KeePass database not readable at ${kdbxPath}` };
+        if (!(await checkKdbxAccess(kdbxPath, fsConstants.R_OK | fsConstants.W_OK))) {
+          return {
+            exitCode: 1,
+            stderr: `KeePass database not readable/writable at ${kdbxPath}`,
+          };
         }
 
         try {
@@ -823,7 +1007,10 @@ export default async function plugin(bb: BbPluginApi) {
               : `Saved & Approved: ${grant.title}\nGrant ID: ${grant.grantId}\nUsername: ${grant.username}${grant.url ? `\nURL: ${grant.url}` : ""}\nUse with: bb latch exec --grant ${grant.grantId} -- <command>`,
           };
         } catch (err) {
-          return { exitCode: 1, stderr: err instanceof Error ? err.message : String(err) };
+          return {
+            exitCode: 1,
+            stderr: err instanceof Error ? err.message : String(err),
+          };
         }
       }
 
@@ -839,15 +1026,33 @@ export default async function plugin(bb: BbPluginApi) {
 
         for (let i = 0; i < flagArgs.length; i++) {
           const arg = flagArgs[i];
-          if (arg === "--grant" && i + 1 < flagArgs.length) grantId = flagArgs[++i];
-          else if (arg === "--password-env" && i + 1 < flagArgs.length) passwordEnv = flagArgs[++i];
-          else if (arg === "--username-env" && i + 1 < flagArgs.length) usernameEnv = flagArgs[++i];
-          else if (arg === "--timeout" && i + 1 < flagArgs.length) {
-            timeoutSec = Number.parseInt(flagArgs[++i], 10);
+          if (
+            arg === "--grant" ||
+            arg === "--password-env" ||
+            arg === "--username-env" ||
+            arg === "--timeout"
+          ) {
+            if (i + 1 >= flagArgs.length) {
+              return { exitCode: 1, stderr: `Missing value for ${arg}.\n${usage}` };
+            }
+            const val = flagArgs[++i];
+            if (arg === "--grant") grantId = val;
+            else if (arg === "--password-env") passwordEnv = val;
+            else if (arg === "--username-env") usernameEnv = val;
+            else if (arg === "--timeout") {
+              const parsed = parseStrictInt(val);
+              if (parsed === null) {
+                return { exitCode: 1, stderr: `Invalid --timeout: ${val}` };
+              }
+              timeoutSec = parsed;
+            }
           } else if (arg === "--help" || arg === "-h") {
             return { exitCode: 0, stdout: usage };
           } else {
-            return { exitCode: 1, stderr: `Unknown option before --: ${arg}\n${usage}` };
+            return {
+              exitCode: 1,
+              stderr: `Unknown option before --: ${arg}\n${usage}`,
+            };
           }
         }
 
@@ -857,11 +1062,26 @@ export default async function plugin(bb: BbPluginApi) {
         if (cmdArgs.length === 0) {
           return { exitCode: 1, stderr: `Missing command after --.\n${usage}` };
         }
-        if (!isValidEnvName(passwordEnv) || !isValidEnvName(usernameEnv)) {
-          return { exitCode: 1, stderr: "Invalid environment variable name." };
+        if (passwordEnv === usernameEnv) {
+          return {
+            exitCode: 1,
+            stderr: "--password-env and --username-env must be different.",
+          };
         }
-        if (!Number.isFinite(timeoutSec) || timeoutSec < 1 || timeoutSec > 600) {
-          return { exitCode: 1, stderr: "--timeout must be between 1 and 600 seconds." };
+        if (
+          !isAllowedSecretEnvName(passwordEnv) ||
+          !isAllowedSecretEnvName(usernameEnv)
+        ) {
+          return {
+            exitCode: 1,
+            stderr: "Invalid or disallowed environment variable name.",
+          };
+        }
+        if (timeoutSec < 1 || timeoutSec > 600) {
+          return {
+            exitCode: 1,
+            stderr: "--timeout must be between 1 and 600 seconds.",
+          };
         }
 
         const grant = grants.get(grantId);
@@ -869,7 +1089,10 @@ export default async function plugin(bb: BbPluginApi) {
           return { exitCode: 1, stderr: `Unknown or expired grant: ${grantId}` };
         }
         if (!ctx.threadId || grant.threadId !== ctx.threadId) {
-          return { exitCode: 1, stderr: `Grant ${grantId} does not belong to this thread.` };
+          return {
+            exitCode: 1,
+            stderr: `Grant ${grantId} does not belong to this thread.`,
+          };
         }
 
         const [command, ...args] = cmdArgs;
@@ -877,18 +1100,36 @@ export default async function plugin(bb: BbPluginApi) {
           [passwordEnv]: grant.password,
           [usernameEnv]: grant.username,
         };
-        const secrets = grant.password ? [grant.password] : [];
+        const secrets: string[] = [];
+        if (grant.password) {
+          secrets.push(grant.password);
+          if (grant.username) {
+            // Scrub HTTP Basic Auth `base64(user:pass)` (e.g. `curl -v -u`)
+            const basicPair = `${grant.username}:${grant.password}`;
+            secrets.push(Buffer.from(basicPair, "utf8").toString("base64"));
+            secrets.push(basicPair);
+          }
+        }
         const timeoutMs = timeoutSec * 1000;
 
-        const hostId = await resolveThreadHostId(ctx.threadId);
+        let hostId: string | null;
+        try {
+          hostId = await resolveThreadHostId(ctx.threadId);
+        } catch (err) {
+          return {
+            exitCode: 1,
+            stderr: `Failed to resolve thread host: ${err instanceof Error ? err.message : String(err)}`,
+          };
+        }
+
         try {
           const result = hostId
             ? await hostClient.call(
                 "exec",
                 { command, args, cwd: ctx.cwd, env, secrets, timeoutMs },
-                { hostId, signal: ctx.signal },
+                { hostId, signal: ctx.signal, timeoutMs: timeoutMs + 5_000 },
               )
-            : await execLocal({
+            : await execCommand({
                 command,
                 args,
                 cwd: ctx.cwd,
@@ -896,6 +1137,7 @@ export default async function plugin(bb: BbPluginApi) {
                 secrets,
                 timeoutMs,
                 signal: ctx.signal,
+                activeChildren: localChildren,
               });
 
           const truncatedNote = result.truncated
@@ -925,5 +1167,9 @@ export default async function plugin(bb: BbPluginApi) {
     }
     pendingRequests.clear();
     grants.clear();
+    for (const child of localChildren) {
+      terminateProcessTree(child, "SIGTERM");
+    }
+    localChildren.clear();
   });
 }

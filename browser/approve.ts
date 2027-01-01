@@ -21,7 +21,7 @@ import {
 } from "../crypto.js";
 
 const DEVICE_ID_STORAGE_KEY = "latch_device_id_v1";
-const API_BASE = "/api/v1/plugins/latch/http";
+const API_BASE = location.pathname.replace(/\/(approve|enroll)$/, "");
 
 kdbxweb.CryptoEngine.setArgon2Impl(
   async (
@@ -100,6 +100,10 @@ function getLocalDeviceId(): string | null {
 
 function setLocalDeviceId(id: string): void {
   localStorage.setItem(DEVICE_ID_STORAGE_KEY, id);
+}
+
+function hasWebAuthn(): boolean {
+  return Boolean(window.isSecureContext && window.PublicKeyCredential);
 }
 
 function defaultDeviceLabel(): string {
@@ -221,15 +225,19 @@ async function unlockMasterPasswordWithDevice(
     device.credentialId,
     fromBase64Url(device.prfSalt),
   );
-  const privateKey = await unwrapPrivateKeyWithPrf(
-    device.wrappedPrivateKey,
-    prfOutput,
-  );
-  const { masterPassword } = await decryptEnvelopeWithPrivateKey(
-    envelope,
-    privateKey,
-  );
-  return masterPassword;
+  try {
+    const privateKey = await unwrapPrivateKeyWithPrf(
+      device.wrappedPrivateKey,
+      prfOutput,
+    );
+    const { masterPassword } = await decryptEnvelopeWithPrivateKey(
+      envelope,
+      privateKey,
+    );
+    return masterPassword;
+  } finally {
+    new Uint8Array(prfOutput).fill(0);
+  }
 }
 
 async function finishDeviceRegistration(params: {
@@ -240,56 +248,64 @@ async function finishDeviceRegistration(params: {
   masterPassword?: string;
   vaultRootUuid?: string;
 }): Promise<{ device: DeviceRecord; code: string }> {
-  const deviceId = `dev_${toBase64Url(crypto.getRandomValues(new Uint8Array(9)))}`;
   const { publicKeyJwk, privateKeyPkcs8 } = await generateDeviceKeyPair();
-  const wrappedPrivateKey = await wrapPrivateKeyWithPrf(
-    privateKeyPkcs8,
-    params.prfOutput,
-  );
-  const mac =
-    params.masterPassword && params.vaultRootUuid
-      ? await signDeviceMac(
-          params.masterPassword,
-          params.vaultRootUuid,
-          deviceId,
-          publicKeyJwk,
-        )
-      : null;
+  let wrappedPrivateKey: { iv: string; ciphertext: string };
+  try {
+    wrappedPrivateKey = await wrapPrivateKeyWithPrf(
+      privateKeyPkcs8,
+      params.prfOutput,
+    );
+  } finally {
+    new Uint8Array(privateKeyPkcs8).fill(0);
+    new Uint8Array(params.prfOutput).fill(0);
+  }
 
-  const device: DeviceRecord = {
-    deviceId,
+  const regRes = await postJson("/devices/register", {
     label: params.label,
     credentialId: params.credentialId,
     prfSalt: toBase64Url(params.prfSalt),
     publicKeyJwk,
     wrappedPrivateKey,
-    mac,
-    createdAt: Date.now(),
-  };
+  });
+  if (!regRes.ok) throw new Error(await regRes.text());
+  const { device } = (await regRes.json()) as { device: DeviceRecord };
+  setLocalDeviceId(device.deviceId);
 
-  const res = await postJson("/devices/register", device);
-  if (!res.ok) throw new Error(await res.text());
-  setLocalDeviceId(deviceId);
-
-  if (params.masterPassword && mac) {
-    const expiresAt = Date.now() + MASTER_PASSWORD_TTL_MS;
-    const envelope = await encryptEnvelopeForDevice(
-      deviceId,
-      publicKeyJwk,
+  if (params.masterPassword && params.vaultRootUuid) {
+    const mac = await signDeviceMac(
       params.masterPassword,
-      expiresAt,
+      params.vaultRootUuid,
+      device.deviceId,
+      device.label,
+      device.publicKeyJwk,
     );
-    await postJson("/envelopes", { envelopes: [envelope] });
+    const envelope = await encryptEnvelopeForDevice(
+      device.deviceId,
+      device.publicKeyJwk,
+      params.masterPassword,
+      Date.now() + MASTER_PASSWORD_TTL_MS,
+    );
+    const trustRes = await postJson("/devices/trust", {
+      deviceId: device.deviceId,
+      mac,
+      envelope,
+    });
+    if (!trustRes.ok) throw new Error(await trustRes.text());
+    device.mac = mac;
   }
 
-  const code = await deviceVerificationCode(deviceId, publicKeyJwk);
+  const code = await deviceVerificationCode(
+    device.deviceId,
+    device.label,
+    device.publicKeyJwk,
+  );
   return { device, code };
 }
 
 // ── KeePass parsing, search, and password generation ───────────────────
 
-function fieldText(val: kdbxweb.KdbxEntryField | undefined): string {
-  if (val === undefined) return "";
+function fieldText(val: kdbxweb.KdbxEntryField | null | undefined): string {
+  if (val == null) return "";
   if (val instanceof kdbxweb.ProtectedValue) return val.getText();
   return String(val);
 }
@@ -370,7 +386,7 @@ function generatePassword(c: CreateConstraints): string {
   if (c.numbers) sets.push("0123456789");
   if (c.symbols) sets.push("!@#$%^&*()-_=+[]{};:,.?");
   if (sets.length === 0) {
-    sets.push("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789");
+    throw new Error("At least one character class must be enabled.");
   }
 
   const all = sets.join("");
@@ -420,6 +436,18 @@ function el<K extends keyof HTMLElementTagNameMap>(
 // ── Dedicated /enroll page (for Android phone — zero master password) ──
 
 async function renderEnrollPage(root: HTMLElement) {
+  if (!hasWebAuthn()) {
+    root.replaceChildren(
+      el(
+        "div",
+        { class: "card" },
+        el("h1", {}, "Enroll this device"),
+        el("p", { class: "err" }, "WebAuthn requires HTTPS and a supported browser."),
+      ),
+    );
+    return;
+  }
+
   const statusEl = el("p", { class: "err" });
   const labelInput = el("input", {
     class: "input",
@@ -469,7 +497,7 @@ async function renderEnrollPage(root: HTMLElement) {
         prfOutput = res.prfOutput;
       }
 
-      statusEl.textContent = "Generating device keypair…";
+      statusEl.textContent = "Generating device keypair & verification code…";
       const { code } = await finishDeviceRegistration({
         label,
         credentialId,
@@ -583,10 +611,16 @@ async function main() {
     return kdbxweb.Kdbx.load(kdbxBytes.slice(0), credentials);
   }
 
+  function requireVaultRootUuid(vault: kdbxweb.Kdbx): string {
+    const id = vault.groups[0]?.uuid.id;
+    if (!id) throw new Error("KeePass vault is missing a root group UUID.");
+    return id;
+  }
+
   /**
    * After unlocking with the master password (e.g. on laptop), verify every
-   * trusted device's HMAC against HKDF(masterPassword, vaultRootUuid) and
-   * automatically refresh 24h envelopes for all verified devices (Mac + Android!).
+   * trusted device's Argon2id-keyed HMAC and automatically refresh 24h
+   * envelopes for all verified devices (Mac + Android).
    */
   async function verifyAndRenewDevices(
     masterPassword: string,
@@ -598,7 +632,7 @@ async function main() {
     const freshEnvelopes: SessionEnvelope[] = [];
 
     for (const dev of payload.devices) {
-      if (dev.mac === null) continue; // pending approval, do not encrypt to it
+      if (dev.mac === null) continue;
       const valid = await verifyDeviceMac(masterPassword, rootUuid, dev);
       if (!valid) {
         tamperedDevices.push(dev);
@@ -667,7 +701,7 @@ async function main() {
         ) ?? null
       : null;
     const canBiometric = Boolean(
-      myDevice && myDevice.mac !== null && myEnvelope && window.PublicKeyCredential,
+      myDevice && myDevice.mac !== null && myEnvelope && hasWebAuthn(),
     );
 
     const statusEl = el("p", { class: "err" }, errorMsg ?? "");
@@ -693,7 +727,7 @@ async function main() {
           statusEl.textContent = "Decrypting vault…";
           db = await decryptVault(pw);
           unlockedPassword = pw;
-          vaultRootUuid = db.groups[0]?.uuid.id ?? "root";
+          vaultRootUuid = requireVaultRootUuid(db);
           unlockedViaBiometric = true;
           renderUnlocked();
         } catch (err) {
@@ -714,19 +748,42 @@ async function main() {
         el("hr"),
       );
     } else if (myDevice && myDevice.mac === null) {
-      const codeHolder = el("p", { class: "muted small" }, "Waiting for laptop approval…");
-      void deviceVerificationCode(myDevice.deviceId, myDevice.publicKeyJwk).then(
-        (code) => {
-          codeHolder.textContent = `This device (${myDevice.label}) is pending approval on your laptop. Verification code: ${code}`;
-        },
+      const codeHolder = el(
+        "p",
+        { class: "muted small" },
+        "Computing verification code…",
       );
-      card.append(codeHolder);
+      void deviceVerificationCode(
+        myDevice.deviceId,
+        myDevice.label,
+        myDevice.publicKeyJwk,
+      ).then((code) => {
+        codeHolder.textContent = `This device (${myDevice.label}) is pending approval on your laptop. Code: ${code}`;
+      });
+      const refreshBtn = el(
+        "button",
+        { class: "btn small-btn", type: "button" },
+        "Refresh",
+      );
+      refreshBtn.addEventListener("click", () => location.reload());
+      card.append(el("div", { class: "banner" }, codeHolder, refreshBtn));
     } else if (myDevice && !myEnvelope) {
+      const refreshBtn = el(
+        "button",
+        { class: "btn small-btn", type: "button" },
+        "Refresh",
+      );
+      refreshBtn.addEventListener("click", () => location.reload());
       card.append(
         el(
-          "p",
-          { class: "muted small" },
-          `24h session expired for ${myDevice.label}. Unlock once with your master password on your laptop to renew all trusted devices.`,
+          "div",
+          { class: "banner" },
+          el(
+            "span",
+            { class: "muted small" },
+            `24h session expired for ${myDevice.label}. Unlock once on your laptop to renew.`,
+          ),
+          refreshBtn,
         ),
       );
     }
@@ -757,7 +814,7 @@ async function main() {
       try {
         db = await decryptVault(pw);
         unlockedPassword = pw;
-        vaultRootUuid = db.groups[0]?.uuid.id ?? "root";
+        vaultRootUuid = requireVaultRootUuid(db);
         unlockedViaBiometric = false;
         await verifyAndRenewDevices(pw, vaultRootUuid);
         renderUnlocked();
@@ -778,13 +835,14 @@ async function main() {
     );
     denyBtn.addEventListener("click", () => void handleDeny());
 
-    const enrollLink = !myDevice && window.PublicKeyCredential
-      ? el(
-          "a",
-          { class: "btn link", href: `${API_BASE}/enroll` },
-          "Enroll this device",
-        )
-      : el("span");
+    const enrollLink =
+      !myDevice && hasWebAuthn()
+        ? el(
+            "a",
+            { class: "btn link", href: `${API_BASE}/enroll` },
+            "Enroll this device",
+          )
+        : el("span");
 
     card.append(
       form,
@@ -796,6 +854,10 @@ async function main() {
   }
 
   function renderDeviceBanners(): HTMLElement | null {
+    // Device trust & enrollment require a fresh master-password unlock (never biometric)
+    // so biometric unlocks cannot extend the 24h master-password TTL.
+    if (unlockedViaBiometric) return null;
+
     const container = el("div", { class: "stack" });
     let hasContent = false;
 
@@ -818,7 +880,14 @@ async function main() {
           `Remove "${bad.label}"`,
         );
         rmBtn.addEventListener("click", async () => {
-          await postJson("/devices/delete", { deviceId: bad.deviceId });
+          rmBtn.disabled = true;
+          const res = await postJson("/devices/delete", {
+            deviceId: bad.deviceId,
+          });
+          if (!res.ok) {
+            rmBtn.disabled = false;
+            return;
+          }
           payload.devices = payload.devices.filter(
             (d) => d.deviceId !== bad.deviceId,
           );
@@ -826,13 +895,14 @@ async function main() {
             (d) => d.deviceId !== bad.deviceId,
           );
           rmBtn.remove();
+          if (tamperedDevices.length === 0) warn.remove();
         });
         warn.append(rmBtn);
       }
       container.append(warn);
     }
 
-    if (!unlockedViaBiometric && renewedCount > 0) {
+    if (renewedCount > 0) {
       hasContent = true;
       container.append(
         el(
@@ -843,7 +913,6 @@ async function main() {
       );
     }
 
-    // Pending devices waiting for visual code verification + HMAC trust
     const pendingDevices = payload.devices.filter((d) => d.mac === null);
     if (pendingDevices.length > 0 && unlockedPassword && vaultRootUuid) {
       hasContent = true;
@@ -854,11 +923,13 @@ async function main() {
           { class: "small" },
           `Pending device: ${pending.label} (computing code…)`,
         );
-        void deviceVerificationCode(pending.deviceId, pending.publicKeyJwk).then(
-          (code) => {
-            info.textContent = `Pending device: ${pending.label} — Code: ${code}`;
-          },
-        );
+        void deviceVerificationCode(
+          pending.deviceId,
+          pending.label,
+          pending.publicKeyJwk,
+        ).then((code) => {
+          info.textContent = `Pending device: ${pending.label} — Code: ${code}`;
+        });
         const trustBtn = el(
           "button",
           { class: "btn primary small-btn", type: "button" },
@@ -879,6 +950,7 @@ async function main() {
               unlockedPassword,
               vaultRootUuid,
               pending.deviceId,
+              pending.label,
               pending.publicKeyJwk,
             );
             const envelope = await encryptEnvelopeForDevice(
@@ -911,7 +983,14 @@ async function main() {
         });
 
         rejectBtn.addEventListener("click", async () => {
-          await postJson("/devices/delete", { deviceId: pending.deviceId });
+          rejectBtn.disabled = true;
+          const res = await postJson("/devices/delete", {
+            deviceId: pending.deviceId,
+          });
+          if (!res.ok) {
+            rejectBtn.disabled = false;
+            return;
+          }
           payload.devices = payload.devices.filter(
             (d) => d.deviceId !== pending.deviceId,
           );
@@ -923,14 +1002,13 @@ async function main() {
       }
     }
 
-    // Offer 1-tap enrollment for the current laptop if not enrolled yet
     const localDeviceId = getLocalDeviceId();
     const currentEnrolled =
       localDeviceId !== null &&
       payload.devices.some((d) => d.deviceId === localDeviceId);
     if (
       !currentEnrolled &&
-      window.PublicKeyCredential &&
+      hasWebAuthn() &&
       unlockedPassword &&
       vaultRootUuid
     ) {
@@ -1230,11 +1308,11 @@ async function main() {
       saveBtn.disabled = true;
       statusEl.className = "muted";
       statusEl.textContent = "Encrypting and saving to KeePass…";
+      const target =
+        groups.find((g) => g.uuid === groupSelect.value)?.group ??
+        vault.getDefaultGroup();
+      const entry = vault.createEntry(target);
       try {
-        const target =
-          groups.find((g) => g.uuid === groupSelect.value)?.group ??
-          vault.getDefaultGroup();
-        const entry = vault.createEntry(target);
         entry.fields.set("Title", title);
         entry.fields.set("UserName", username);
         entry.fields.set("URL", url);
@@ -1261,6 +1339,9 @@ async function main() {
           window.close();
         } catch {}
       } catch (err) {
+        // Roll back the in-memory entry so retrying never appends duplicates.
+        const idx = target.entries.indexOf(entry);
+        if (idx !== -1) target.entries.splice(idx, 1);
         saveBtn.disabled = false;
         statusEl.className = "err";
         statusEl.textContent =

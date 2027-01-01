@@ -1,9 +1,10 @@
 /**
- * Shared WebCrypto helpers for multi-device Latch key wrapping and
+ * Shared WebCrypto + Argon2id helpers for multi-device Latch key wrapping and
  * master-password-authenticated device trust (HMAC-SHA256).
  *
  * Works identically in browsers (WebCrypto) and Node 22+ (globalThis.crypto.subtle).
  */
+import { argon2id } from "hash-wasm";
 import type { DeviceRecord, SessionEnvelope } from "./contract.js";
 
 export const MASTER_PASSWORD_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
@@ -23,14 +24,18 @@ export function fromBase64Url(str: string): Uint8Array<ArrayBuffer> {
   return out;
 }
 
-/** Deterministic canonical string for a device's identity + RSA public key. */
+/**
+ * Deterministic canonical string binding a device's server-assigned ID, label,
+ * and RSA public key parameters.
+ */
 export function canonicalDevicePayload(
   deviceId: string,
+  label: string,
   publicKeyJwk: Record<string, unknown>,
 ): string {
-  // Only bind the cryptographic parameters of the RSA public key + deviceId.
   return JSON.stringify({
     deviceId,
+    label,
     kty: publicKeyJwk.kty,
     n: publicKeyJwk.n,
     e: publicKeyJwk.e,
@@ -38,55 +43,77 @@ export function canonicalDevicePayload(
   });
 }
 
-/** Short 8-hex-char visual fingerprint (e.g. "A7F2-9C1B") for phone→laptop approval. */
+/**
+ * 64-bit visual verification code (e.g. "A7F2-9C1B-4E8D-03FA") derived via
+ * Argon2id so offline second-preimage grinding is infeasible.
+ */
 export async function deviceVerificationCode(
   deviceId: string,
+  label: string,
   publicKeyJwk: Record<string, unknown>,
 ): Promise<string> {
-  const data = new TextEncoder().encode(
-    canonicalDevicePayload(deviceId, publicKeyJwk),
-  );
-  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", data));
-  const hex = Array.from(digest.subarray(0, 4))
+  const payload = canonicalDevicePayload(deviceId, label, publicKeyJwk);
+  const digest = await argon2id({
+    password: new TextEncoder().encode(payload),
+    salt: new TextEncoder().encode("bb-plugin-latch-verify-v2"),
+    parallelism: 1,
+    iterations: 2,
+    memorySize: 16_384, // 16 MiB
+    hashLength: 8, // 64 bits
+    outputType: "binary",
+  });
+  const hex = Array.from(digest)
     .map((b) => b.toString(16).padStart(2, "0").toUpperCase())
     .join("");
-  return `${hex.slice(0, 4)}-${hex.slice(4, 8)}`;
+  return `${hex.slice(0, 4)}-${hex.slice(4, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}`;
 }
 
+/**
+ * Derives the HMAC-SHA256 device-trust key from masterPassword + vaultRootUuid
+ * using Argon2id (never fast SHA-256, and never falls back to a public salt).
+ */
 async function deriveDeviceAuthKey(
   masterPassword: string,
   vaultRootUuid: string,
 ): Promise<CryptoKey> {
-  const ikm = await crypto.subtle.importKey(
-    "raw",
-    new TextEncoder().encode(masterPassword),
-    "HKDF",
-    false,
-    ["deriveKey"],
-  );
-  return crypto.subtle.deriveKey(
-    {
-      name: "HKDF",
-      hash: "SHA-256",
-      salt: new TextEncoder().encode(`bb-plugin-latch-device-mac-v1:${vaultRootUuid}`),
-      info: new TextEncoder().encode("hmac-sha256"),
-    },
-    ikm,
-    { name: "HMAC", hash: "SHA-256", length: 256 },
-    false,
-    ["sign", "verify"],
-  );
+  if (!vaultRootUuid || vaultRootUuid.length < 8) {
+    throw new Error("Missing KeePass vault root UUID.");
+  }
+  const rawKey = await argon2id({
+    password: new TextEncoder().encode(masterPassword),
+    salt: new TextEncoder().encode(`bb-plugin-latch-mac-v2:${vaultRootUuid}`),
+    parallelism: 1,
+    iterations: 2,
+    memorySize: 16_384, // 16 MiB
+    hashLength: 32,
+    outputType: "binary",
+  });
+  const keyBytes = new Uint8Array(new ArrayBuffer(rawKey.byteLength));
+  keyBytes.set(rawKey);
+  try {
+    return await crypto.subtle.importKey(
+      "raw",
+      keyBytes,
+      { name: "HMAC", hash: "SHA-256" },
+      false,
+      ["sign", "verify"],
+    );
+  } finally {
+    keyBytes.fill(0);
+    rawKey.fill(0);
+  }
 }
 
 export async function signDeviceMac(
   masterPassword: string,
   vaultRootUuid: string,
   deviceId: string,
+  label: string,
   publicKeyJwk: Record<string, unknown>,
 ): Promise<string> {
   const key = await deriveDeviceAuthKey(masterPassword, vaultRootUuid);
   const data = new TextEncoder().encode(
-    canonicalDevicePayload(deviceId, publicKeyJwk),
+    canonicalDevicePayload(deviceId, label, publicKeyJwk),
   );
   const sig = await crypto.subtle.sign("HMAC", key, data);
   return toBase64Url(new Uint8Array(sig));
@@ -95,13 +122,13 @@ export async function signDeviceMac(
 export async function verifyDeviceMac(
   masterPassword: string,
   vaultRootUuid: string,
-  device: Pick<DeviceRecord, "deviceId" | "publicKeyJwk" | "mac">,
+  device: Pick<DeviceRecord, "deviceId" | "label" | "publicKeyJwk" | "mac">,
 ): Promise<boolean> {
   if (!device.mac) return false;
   try {
     const key = await deriveDeviceAuthKey(masterPassword, vaultRootUuid);
     const data = new TextEncoder().encode(
-      canonicalDevicePayload(device.deviceId, device.publicKeyJwk),
+      canonicalDevicePayload(device.deviceId, device.label, device.publicKeyJwk),
     );
     return await crypto.subtle.verify(
       "HMAC",
@@ -190,13 +217,17 @@ export async function unwrapPrivateKeyWithPrf(
     aesKey,
     fromBase64Url(wrapped.ciphertext),
   );
-  return crypto.subtle.importKey(
-    "pkcs8",
-    pkcs8,
-    { name: "RSA-OAEP", hash: "SHA-256" },
-    false,
-    ["decrypt"],
-  );
+  try {
+    return await crypto.subtle.importKey(
+      "pkcs8",
+      pkcs8,
+      { name: "RSA-OAEP", hash: "SHA-256" },
+      false,
+      ["decrypt"],
+    );
+  } finally {
+    new Uint8Array(pkcs8).fill(0);
+  }
 }
 
 /**
@@ -209,6 +240,13 @@ export async function encryptEnvelopeForDevice(
   masterPassword: string,
   expiresAt: number,
 ): Promise<SessionEnvelope> {
+  if (
+    publicKeyJwk.kty !== "RSA" ||
+    typeof publicKeyJwk.n !== "string" ||
+    publicKeyJwk.n.length < 342
+  ) {
+    throw new Error("Invalid RSA-2048+ public key.");
+  }
   const pubKey = await crypto.subtle.importKey(
     "jwk",
     publicKeyJwk as JsonWebKey,
@@ -217,30 +255,39 @@ export async function encryptEnvelopeForDevice(
     ["encrypt"],
   );
   const rawAes = crypto.getRandomValues(new Uint8Array(32));
-  const aesKey = await crypto.subtle.importKey(
-    "raw",
-    rawAes,
-    { name: "AES-GCM" },
-    false,
-    ["encrypt"],
-  );
-  const iv = crypto.getRandomValues(new Uint8Array(12));
   const plaintext = new TextEncoder().encode(
     JSON.stringify({ masterPassword, expiresAt }),
   );
-  const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, aesKey, plaintext);
-  const wrappedAesKey = await crypto.subtle.encrypt(
-    { name: "RSA-OAEP" },
-    pubKey,
-    rawAes,
-  );
-  return {
-    deviceId,
-    wrappedAesKey: toBase64Url(new Uint8Array(wrappedAesKey)),
-    iv: toBase64Url(iv),
-    ciphertext: toBase64Url(new Uint8Array(ct)),
-    expiresAt,
-  };
+  try {
+    const aesKey = await crypto.subtle.importKey(
+      "raw",
+      rawAes,
+      { name: "AES-GCM" },
+      false,
+      ["encrypt"],
+    );
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const ct = await crypto.subtle.encrypt(
+      { name: "AES-GCM", iv },
+      aesKey,
+      plaintext,
+    );
+    const wrappedAesKey = await crypto.subtle.encrypt(
+      { name: "RSA-OAEP" },
+      pubKey,
+      rawAes,
+    );
+    return {
+      deviceId,
+      wrappedAesKey: toBase64Url(new Uint8Array(wrappedAesKey)),
+      iv: toBase64Url(iv),
+      ciphertext: toBase64Url(new Uint8Array(ct)),
+      expiresAt,
+    };
+  } finally {
+    rawAes.fill(0);
+    plaintext.fill(0);
+  }
 }
 
 export async function decryptEnvelopeWithPrivateKey(
@@ -252,28 +299,34 @@ export async function decryptEnvelopeWithPrivateKey(
     privateKey,
     fromBase64Url(envelope.wrappedAesKey),
   );
-  const aesKey = await crypto.subtle.importKey(
-    "raw",
-    rawAes,
-    { name: "AES-GCM" },
-    false,
-    ["decrypt"],
-  );
-  const ptBuf = await crypto.subtle.decrypt(
-    { name: "AES-GCM", iv: fromBase64Url(envelope.iv) },
-    aesKey,
-    fromBase64Url(envelope.ciphertext),
-  );
-  const payload = JSON.parse(new TextDecoder().decode(ptBuf)) as {
-    masterPassword: string;
-    expiresAt: number;
-  };
-  if (
-    typeof payload.masterPassword !== "string" ||
-    typeof payload.expiresAt !== "number" ||
-    payload.expiresAt <= Date.now()
-  ) {
-    throw new Error("24h session expired. Unlock once on your laptop to renew.");
+  let ptBuf: ArrayBuffer | null = null;
+  try {
+    const aesKey = await crypto.subtle.importKey(
+      "raw",
+      rawAes,
+      { name: "AES-GCM" },
+      false,
+      ["decrypt"],
+    );
+    ptBuf = await crypto.subtle.decrypt(
+      { name: "AES-GCM", iv: fromBase64Url(envelope.iv) },
+      aesKey,
+      fromBase64Url(envelope.ciphertext),
+    );
+    const payload = JSON.parse(new TextDecoder().decode(ptBuf)) as {
+      masterPassword: string;
+      expiresAt: number;
+    };
+    if (
+      typeof payload.masterPassword !== "string" ||
+      typeof payload.expiresAt !== "number" ||
+      payload.expiresAt <= Date.now()
+    ) {
+      throw new Error("24h session expired. Unlock once on your laptop to renew.");
+    }
+    return payload;
+  } finally {
+    new Uint8Array(rawAes).fill(0);
+    if (ptBuf) new Uint8Array(ptBuf).fill(0);
   }
-  return payload;
 }

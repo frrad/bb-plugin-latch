@@ -18,18 +18,19 @@
       ]
     },
     "noEmit": true,
+    "allowImportingTsExtensions": true,
     "skipLibCheck": false
   },
   "include": [
     "contract.ts",
     "crypto.ts",
+    "exec.ts",
     "host.ts",
     "scrub.ts",
     "server.ts",
     "app.tsx",
     "browser",
     "components",
-    "lib",
-    "hooks"
+    "lib"
   ]
 }

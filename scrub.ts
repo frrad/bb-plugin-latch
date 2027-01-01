@@ -1,7 +1,6 @@
 /**
  * Scrub secret values from command output before returning it to an agent.
- * Also scrubs URL-encoded and base64-encoded representations for non-trivial
- * secrets (e.g. HTTP Basic Auth headers or query parameters).
+ * Covers raw, URL-encoded, base64-encoded, and JSON-escaped representations.
  */
 export function scrubSecrets(text: string, secrets: readonly string[]): string {
   if (text.length === 0 || secrets.length === 0) return text;
@@ -14,9 +13,10 @@ export function scrubSecrets(text: string, secrets: readonly string[]): string {
       if (encoded !== secret) variants.add(encoded);
       const b64 = Buffer.from(secret, "utf8").toString("base64");
       if (b64.length >= 6) variants.add(b64);
+      const jsonEsc = JSON.stringify(secret).slice(1, -1);
+      if (jsonEsc !== secret) variants.add(jsonEsc);
     }
   }
-  // Replace longest variants first so substrings don't break longer matches.
   const ordered = [...variants].sort((a, b) => b.length - a.length);
   let out = text;
   for (const needle of ordered) {

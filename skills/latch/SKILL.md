@@ -5,7 +5,7 @@ description: "Request session-scoped KeePass credentials from the user or create
 
 # Latch (KeePass credential grants)
 
-Use `bb latch` whenever you need a stored password or need to save a newly generated password to the user's KeePass database. Passwords are never returned in cleartext; they are injected only into commands run via `bb latch exec` and scrubbed from stdout/stderr.
+Use `bb latch` whenever you need a stored password or need to save a newly generated password to the user's KeePass database. Passwords are never returned in cleartext; they are injected only into commands run via `bb latch exec` and scrubbed from stdout/stderr to prevent accidental leakage into chat/context.
 
 ## Request an existing credential
 
@@ -31,7 +31,7 @@ bb latch create \
   --json
 ```
 
-Optional constraint flags: `--no-symbols`, `--no-numbers`, `--no-uppercase`, `--no-lowercase`.
+Optional constraint flags: `--no-symbols`, `--no-numbers`, `--no-uppercase`, `--no-lowercase` (at least one class must remain enabled).
 The user reviews/regenerates the password in their browser, saves it to KeePass, and grants it to this thread — returning the same `{ grantId, title, username, url }`.
 
 ## Run a command with an approved grant
@@ -40,6 +40,6 @@ The user reviews/regenerates the password in their browser, saves it to KeePass,
 bb latch exec --grant grant_... -- sh -c 'curl -u "$LATCH_USERNAME:$LATCH_PASSWORD" https://api.example.com'
 ```
 
-- Default env vars: `LATCH_PASSWORD` and `LATCH_USERNAME` (override with `--password-env` / `--username-env`).
+- Default env vars: `LATCH_PASSWORD` and `LATCH_USERNAME` (override with `--password-env` / `--username-env`; must be distinct and non-system variable names).
 - Grants are scoped to the current thread and cleared when the thread is archived or deleted.
-- Never try to print or exfiltrate `$LATCH_PASSWORD`.
+- Never try to print, write to disk, or exfiltrate `$LATCH_PASSWORD`.

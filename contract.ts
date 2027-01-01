@@ -1,13 +1,18 @@
 import { defineRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 
-export const createConstraintsSchema = z.object({
-  length: z.number().int().min(8).max(128).default(24),
-  uppercase: z.boolean().default(true),
-  lowercase: z.boolean().default(true),
-  numbers: z.boolean().default(true),
-  symbols: z.boolean().default(true),
-});
+export const createConstraintsSchema = z
+  .object({
+    length: z.number().int().min(8).max(128).default(24),
+    uppercase: z.boolean().default(true),
+    lowercase: z.boolean().default(true),
+    numbers: z.boolean().default(true),
+    symbols: z.boolean().default(true),
+  })
+  .refine(
+    (c) => c.uppercase || c.lowercase || c.numbers || c.symbols,
+    "At least one character class must be enabled",
+  );
 export type CreateConstraints = z.infer<typeof createConstraintsSchema>;
 
 export const createSpecSchema = z.object({
@@ -30,27 +35,45 @@ export const pendingRequestSchema = z.object({
 export type PendingRequest = z.infer<typeof pendingRequestSchema>;
 
 export const wrappedKeySchema = z.object({
-  iv: z.string().min(1),
-  ciphertext: z.string().min(1),
+  iv: z.string().min(1).max(64),
+  ciphertext: z.string().min(1).max(16_384),
 });
+
+/** Validates an RSA-OAEP-256 public JWK with at least a 2048-bit modulus. */
+export const rsaPublicKeyJwkSchema = z
+  .object({
+    kty: z.literal("RSA"),
+    alg: z.literal("RSA-OAEP-256").optional(),
+    n: z.string().min(342).max(2048), // >= 2048-bit RSA modulus in base64url
+    e: z.string().min(2).max(32),
+  })
+  .passthrough();
 
 export const deviceRecordSchema = z.object({
   deviceId: z.string().min(1).max(128),
-  label: z.string().min(1).max(120),
+  label: z.string().trim().min(1).max(120),
   credentialId: z.string().min(1).max(1024),
   prfSalt: z.string().min(1).max(256),
-  publicKeyJwk: z.record(z.string(), z.unknown()),
+  publicKeyJwk: rsaPublicKeyJwkSchema,
   wrappedPrivateKey: wrappedKeySchema,
   mac: z.string().min(1).max(256).nullable(),
   createdAt: z.number(),
 });
 export type DeviceRecord = z.infer<typeof deviceRecordSchema>;
 
+export const registerDeviceInputSchema = z.object({
+  label: z.string().trim().min(1).max(120),
+  credentialId: z.string().min(1).max(1024),
+  prfSalt: z.string().min(1).max(256),
+  publicKeyJwk: rsaPublicKeyJwkSchema,
+  wrappedPrivateKey: wrappedKeySchema,
+});
+
 export const sessionEnvelopeSchema = z.object({
   deviceId: z.string().min(1).max(128),
-  wrappedAesKey: z.string().min(1),
-  iv: z.string().min(1),
-  ciphertext: z.string().min(1),
+  wrappedAesKey: z.string().min(1).max(2048),
+  iv: z.string().min(1).max(64),
+  ciphertext: z.string().min(1).max(8192),
   expiresAt: z.number(),
 });
 export type SessionEnvelope = z.infer<typeof sessionEnvelopeSchema>;
@@ -60,19 +83,11 @@ export const rpcContract = defineRpcContract({
     input: z.object({ threadId: z.string().min(1) }),
     output: z.object({
       requests: z.array(pendingRequestSchema),
-      kdbxConfigured: z.boolean(),
     }),
   },
   pending_deny: {
     input: z.object({ requestId: z.string().min(1) }),
     output: z.object({ denied: z.boolean() }),
-  },
-  status: {
-    input: z.null(),
-    output: z.object({
-      kdbxPath: z.string(),
-      kdbxExists: z.boolean(),
-    }),
   },
 });
 
