@@ -1,0 +1,62 @@
+{
+  "name": "bb-plugin-latch",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Session-scoped KeePass credential approval with client-side decryption, Touch ID, and exec-only secret injection.",
+  "keywords": [
+    "bb-plugin",
+    "keepass",
+    "kdbx",
+    "credentials",
+    "webauthn",
+    "touch-id",
+    "secrets"
+  ],
+  "scripts": {
+    "build:browser": "node scripts/build-browser.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/*.test.mjs"
+  },
+  "engines": {
+    "bb": ">=0.52",
+    "bbPluginSdk": ">=0.6.343"
+  },
+  "bb": {
+    "name": "Latch",
+    "description": "Approve one KeePass credential per thread with Touch ID and inject it into commands via exec without exposing the password.",
+    "branding": {
+      "icon": "KeyRound"
+    },
+    "server": "./server.ts",
+    "host": "./host.ts",
+    "app": "./app.tsx",
+    "skills": [
+      "skills"
+    ]
+  },
+  "bbMarketplace": {
+    "category": "security"
+  },
+  "dependencies": {
+    "@radix-ui/react-slot": "^1.5.1",
+    "hash-wasm": "^4.13.0",
+    "kdbxweb": "^2.1.1",
+    "zod": "^4.6.5"
+  },
+  "devDependencies": {
+    "@get-bb/plugin-sdk": "0.6.343",
+    "@types/better-sqlite3": "^9.6.0",
+    "@types/node": "^22.0.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "better-sqlite3": "^13.2.0",
+    "class-variance-authority": "^0.7.1",
+    "clsx": "^2.1.1",
+    "cron-parser": "^5.5.0",
+    "esbuild": "^0.28.2",
+    "hono": "^4.11.9",
+    "sonner": "^2.0.8",
+    "tailwind-merge": "^3.7.3",
+    "typescript": "^5.7.0"
+  }
+}
