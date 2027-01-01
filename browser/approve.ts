@@ -19,6 +19,15 @@ import {
   verifyDeviceMac,
   wrapPrivateKeyWithPrf,
 } from "../crypto.js";
+import {
+  MAX_TAG_COUNT,
+  MAX_TAG_LENGTH,
+  collectVault,
+  normalizeTags,
+  parseTagsInput,
+  searchEntries,
+  type VaultEntry,
+} from "./vault.js";
 
 const DEVICE_ID_STORAGE_KEY = "latch_device_id_v1";
 const API_BASE = location.pathname.replace(/\/(approve|enroll)$/, "");
@@ -51,26 +60,11 @@ kdbxweb.CryptoEngine.setArgon2Impl(
 
 interface RequestPayload {
   request: PendingRequest;
+  suppliedPassword?: string | null;
   kdbxBase64: string;
   kdbxSha256: string;
   devices: DeviceRecord[];
   envelopes: SessionEnvelope[];
-}
-
-interface VaultEntry {
-  uuid: string;
-  title: string;
-  username: string;
-  url: string;
-  notes: string;
-  groupPath: string;
-  getPassword: () => string;
-}
-
-interface VaultGroup {
-  uuid: string;
-  path: string;
-  group: kdbxweb.KdbxGroup;
 }
 
 function fromBase64(b64: string): ArrayBuffer {
@@ -302,73 +296,7 @@ async function finishDeviceRegistration(params: {
   return { device, code };
 }
 
-// ── KeePass parsing, search, and password generation ───────────────────
-
-function fieldText(val: kdbxweb.KdbxEntryField | null | undefined): string {
-  if (val == null) return "";
-  if (val instanceof kdbxweb.ProtectedValue) return val.getText();
-  return String(val);
-}
-
-function collectVault(db: kdbxweb.Kdbx): {
-  entries: VaultEntry[];
-  groups: VaultGroup[];
-} {
-  const recycleBinUuid = db.meta.recycleBinUuid?.id ?? null;
-  const entries: VaultEntry[] = [];
-  const groups: VaultGroup[] = [];
-
-  function walk(group: kdbxweb.KdbxGroup, prefix: string) {
-    if (recycleBinUuid && group.uuid.id === recycleBinUuid) return;
-    const name = group.name || "Root";
-    const path = prefix ? `${prefix} / ${name}` : name;
-    groups.push({ uuid: group.uuid.id, path, group });
-    for (const entry of group.entries) {
-      entries.push({
-        uuid: entry.uuid.id,
-        title: fieldText(entry.fields.get("Title")),
-        username: fieldText(entry.fields.get("UserName")),
-        url: fieldText(entry.fields.get("URL")),
-        notes: fieldText(entry.fields.get("Notes")),
-        groupPath: path,
-        getPassword: () => fieldText(entry.fields.get("Password")),
-      });
-    }
-    for (const child of group.groups) {
-      walk(child, path);
-    }
-  }
-
-  for (const root of db.groups) {
-    walk(root, "");
-  }
-  return { entries, groups };
-}
-
-function searchEntries(entries: VaultEntry[], query: string): VaultEntry[] {
-  const q = query.trim().toLowerCase();
-  if (!q) return entries.slice(0, 50);
-  const tokens = q.split(/\s+/).filter(Boolean);
-  const scored: { entry: VaultEntry; score: number }[] = [];
-  for (const entry of entries) {
-    const title = entry.title.toLowerCase();
-    const url = entry.url.toLowerCase();
-    const user = entry.username.toLowerCase();
-    const notes = entry.notes.toLowerCase();
-    const haystack = `${title} ${url} ${user} ${notes} ${entry.groupPath.toLowerCase()}`;
-    if (!tokens.every((t) => haystack.includes(t))) continue;
-    let score = 0;
-    if (title === q) score += 100;
-    else if (title.includes(q)) score += 50;
-    if (url.includes(q)) score += 40;
-    if (user.includes(q)) score += 20;
-    scored.push({ entry, score });
-  }
-  scored.sort(
-    (a, b) => b.score - a.score || a.entry.title.localeCompare(b.entry.title),
-  );
-  return scored.map((s) => s.entry);
-}
+// ── Password generation ────────────────────────────────────────────────
 
 function randomInt(max: number): number {
   const limit = Math.floor(0x1_0000_0000 / max) * max;
@@ -687,6 +615,7 @@ async function main() {
     await postJson("/deny", { requestId });
     db = null;
     unlockedPassword = null;
+    payload.suppliedPassword = null;
     renderDone("Denied", "The request was denied. You can close this tab.");
   }
 
@@ -716,6 +645,13 @@ async function main() {
         req.kind === "read" ? "CREDENTIAL REQUEST" : "CREATE CREDENTIAL",
       ),
       el("div", { class: "req-summary" }, summary),
+      req.kind === "create" && req.createSpec?.hasSuppliedPassword
+        ? el(
+            "div",
+            { class: "muted small" },
+            "Agent supplied a password (review or regenerate after unlocking)",
+          )
+        : null,
       req.reason ? el("div", { class: "muted" }, `Reason: ${req.reason}`) : null,
     );
   }
@@ -1182,11 +1118,15 @@ async function main() {
       statusEl.className = "muted";
       statusEl.textContent = "Sending credential…";
       try {
+        const safeTags = entry.tags
+          .slice(0, MAX_TAG_COUNT)
+          .map((t) => t.slice(0, MAX_TAG_LENGTH));
         const res = await postJson("/approve", {
           requestId,
           title: entry.title,
           username: entry.username,
           url: entry.url,
+          tags: safeTags,
           password: entry.getPassword(),
         });
         if (!res.ok) throw new Error(await res.text());
@@ -1215,6 +1155,15 @@ async function main() {
     });
     const listBox = el("div", { class: "stack" });
 
+    function renderTagPills(tags: string[]): HTMLElement | null {
+      if (tags.length === 0) return null;
+      return el(
+        "div",
+        { class: "tag-list" },
+        ...tags.map((tag) => el("span", { class: "tag-pill" }, tag)),
+      );
+    }
+
     function updateList() {
       const matches = searchEntries(entries, searchInput.value);
       listBox.replaceChildren();
@@ -1242,6 +1191,7 @@ async function main() {
               ? el("div", { class: "muted small" }, `URL: ${only.url}`)
               : null,
             el("div", { class: "muted small" }, `Group: ${only.groupPath}`),
+            renderTagPills(only.tags),
             bigBtn,
           ),
         );
@@ -1268,6 +1218,7 @@ async function main() {
                 [entry.username, entry.url].filter(Boolean).join(" · ") ||
                   entry.groupPath,
               ),
+              renderTagPills(entry.tags),
             ),
             btn,
           ),
@@ -1320,12 +1271,34 @@ async function main() {
       value: spec.url,
       placeholder: "URL",
     });
+    const tagsInput = el("input", {
+      class: "input",
+      value: spec.tags.join(", "),
+      placeholder: "Tags (comma-separated, optional)",
+    });
+    const hasSupplied =
+      typeof payload.suppliedPassword === "string" &&
+      payload.suppliedPassword.length > 0;
     const pwInput = el("input", {
       class: "input mono",
       type: "password",
-      value: generatePassword(spec.constraints),
+      value: hasSupplied
+        ? payload.suppliedPassword!
+        : generatePassword(spec.constraints),
     });
     const pwField = createPasswordField(pwInput);
+    const pwLabelText = el(
+      "span",
+      {},
+      hasSupplied ? "Password (supplied by agent)" : "Generated password",
+    );
+    const suppliedWarn = hasSupplied
+      ? el(
+          "div",
+          { class: "warn-banner" },
+          "This password was supplied by the agent rather than generated in your browser. Review it or click Regenerate to replace it.",
+        )
+      : null;
 
     const regenBtn = el(
       "button",
@@ -1334,6 +1307,9 @@ async function main() {
     );
     regenBtn.addEventListener("click", () => {
       pwInput.value = generatePassword(spec.constraints);
+      payload.suppliedPassword = null;
+      pwLabelText.textContent = "Generated password";
+      suppliedWarn?.remove();
     });
 
     const groupSelect = el("select", { class: "input" });
@@ -1352,11 +1328,13 @@ async function main() {
       el("label", { class: "label" }, "Title", titleInput),
       el("label", { class: "label" }, "Username", userInput),
       el("label", { class: "label" }, "URL", urlInput),
+      el("label", { class: "label" }, "Tags", tagsInput),
       el("label", { class: "label" }, "Group", groupSelect),
+      suppliedWarn,
       el(
         "div",
         { class: "label" },
-        el("span", {}, "Generated password"),
+        pwLabelText,
         el("div", { class: "row" }, pwField, regenBtn),
       ),
       saveBtn,
@@ -1367,22 +1345,37 @@ async function main() {
       const title = titleInput.value.trim();
       const username = userInput.value;
       const url = urlInput.value.trim();
+      const tags = parseTagsInput(tagsInput.value);
       const password = pwInput.value;
       if (!title || !password) {
         statusEl.textContent = "Title and password are required.";
         return;
       }
+      if (tags.length > MAX_TAG_COUNT) {
+        statusEl.textContent = `Too many tags (maximum ${MAX_TAG_COUNT}).`;
+        return;
+      }
+      if (tags.some((t) => t.length > MAX_TAG_LENGTH)) {
+        statusEl.textContent = `Each tag must be at most ${MAX_TAG_LENGTH} characters.`;
+        return;
+      }
       saveBtn.disabled = true;
       statusEl.className = "muted";
       statusEl.textContent = "Encrypting and saving to KeePass…";
-      const target =
-        groups.find((g) => g.uuid === groupSelect.value)?.group ??
-        vault.getDefaultGroup();
+      const selectedGroup = groups.find((g) => g.uuid === groupSelect.value);
+      const target = selectedGroup?.group ?? vault.getDefaultGroup();
+      const effectiveTags = normalizeTags([
+        ...(selectedGroup?.tags ?? []),
+        ...tags,
+      ])
+        .slice(0, MAX_TAG_COUNT)
+        .map((t) => t.slice(0, MAX_TAG_LENGTH));
       const entry = vault.createEntry(target);
       try {
         entry.fields.set("Title", title);
         entry.fields.set("UserName", username);
         entry.fields.set("URL", url);
+        entry.tags = tags;
         entry.fields.set("Password", kdbxweb.ProtectedValue.fromString(password));
         const savedBuf = await vault.save();
 
@@ -1391,6 +1384,7 @@ async function main() {
           title,
           username,
           url,
+          tags: effectiveTags,
           password,
           updatedKdbxBase64: toBase64(savedBuf),
           expectedKdbxSha256: payload.kdbxSha256,
@@ -1398,6 +1392,7 @@ async function main() {
         if (!res.ok) throw new Error(await res.text());
         db = null;
         unlockedPassword = null;
+        payload.suppliedPassword = null;
         renderDone(
           "Saved & Approved",
           `Saved "${title}" to KeePass and granted to this thread. You can close this tab.`,

@@ -20,6 +20,7 @@ import {
   registerDeviceInputSchema,
   rpcContract,
   sessionEnvelopeSchema,
+  tagsSchema,
   type CreateSpec,
   type DeviceRecord,
   type PendingRequest,
@@ -64,6 +65,7 @@ interface GrantMetadata {
   title: string;
   username: string;
   url: string;
+  tags: string[];
 }
 
 interface GrantInternal extends GrantMetadata {
@@ -74,6 +76,7 @@ interface GrantInternal extends GrantMetadata {
 
 interface PendingRequestInternal {
   public: PendingRequest;
+  suppliedPassword: string | null;
   resolve: (grant: GrantMetadata) => void;
   reject: (err: Error) => void;
   timer: ReturnType<typeof setTimeout>;
@@ -84,6 +87,7 @@ const approveBodySchema = z.object({
   title: z.string().max(300),
   username: z.string().max(500),
   url: z.string().max(2000).default(""),
+  tags: tagsSchema,
   password: z.string(),
   updatedKdbxBase64: z.string().optional(),
   expectedKdbxSha256: z.string().optional(),
@@ -140,6 +144,20 @@ function parseStrictInt(raw: string): number | null {
   if (!/^\d+$/.test(raw)) return null;
   const n = Number.parseInt(raw, 10);
   return Number.isSafeInteger(n) ? n : null;
+}
+
+function normalizeTags(raw: Iterable<string>): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    const trimmed = item.trim();
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(trimmed);
+  }
+  return out;
 }
 
 function createMutex() {
@@ -254,6 +272,12 @@ function buildApproveHtml(pluginId: string): string {
   }
   .entry-info { min-width: 0; flex: 1; }
   .entry-title { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .tag-list { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
+  .tag-pill {
+    display: inline-block; padding: 2px 8px; border-radius: 999px;
+    border: 1px solid var(--border); background: var(--bg);
+    color: var(--muted); font-size: 12px; line-height: 1.4;
+  }
   .muted { color: var(--muted); }
   .small { font-size: 13px; }
   .err { color: var(--danger); margin: 0; font-size: 13px; }
@@ -387,6 +411,7 @@ export default async function plugin(bb: BbPluginApi) {
     query?: string;
     reason?: string;
     createSpec?: CreateSpec;
+    suppliedPassword?: string | null;
     signal?: AbortSignal;
   }): Promise<GrantMetadata> {
     const id = newId("req");
@@ -429,6 +454,7 @@ export default async function plugin(bb: BbPluginApi) {
 
       pendingRequests.set(id, {
         public: pub,
+        suppliedPassword: params.suppliedPassword ?? null,
         resolve: (grant) => {
           cleanup();
           resolve(grant);
@@ -645,6 +671,7 @@ export default async function plugin(bb: BbPluginApi) {
       return c.json(
         {
           request: pending.public,
+          suppliedPassword: pending.suppliedPassword,
           kdbxBase64: buf.toString("base64"),
           kdbxSha256: sha256Hex(buf),
           devices,
@@ -744,12 +771,14 @@ export default async function plugin(bb: BbPluginApi) {
       }
 
       const grantId = newId("grant");
+      const tags = normalizeTags(body.tags);
       const grant: GrantInternal = {
         grantId,
         threadId: pending.public.threadId,
         title: body.title,
         username: body.username,
         url: body.url,
+        tags,
         password: body.password,
         createdAt: Date.now(),
       };
@@ -760,6 +789,7 @@ export default async function plugin(bb: BbPluginApi) {
         title: grant.title,
         username: grant.username,
         url: grant.url,
+        tags: grant.tags,
       });
 
       return c.json({ ok: true, grantId });
@@ -791,7 +821,7 @@ export default async function plugin(bb: BbPluginApi) {
   const usage = [
     "Usage:",
     "  bb latch get <query> [--reason <text>] [--json]",
-    "  bb latch create --title <title> --username <user> [--url <url>] [--length <n>] [--no-symbols] [--no-numbers] [--no-uppercase] [--no-lowercase] [--reason <text>] [--json]",
+    "  bb latch create --title <title> --username <user> [--url <url>] [--tag <tag>]... [--length <n>] [--no-symbols] [--no-numbers] [--no-uppercase] [--no-lowercase] [--password <secret>] [--reason <text>] [--json]",
     "  bb latch exec --grant <grant-id> [--password-env <NAME>] [--username-env <NAME>] [--timeout <sec>] -- <command...>",
   ].join("\n");
 
@@ -830,9 +860,9 @@ export default async function plugin(bb: BbPluginApi) {
       {
         name: "create",
         summary:
-          "Propose a new KeePass entry with a locally generated password (returns grantId)",
+          "Propose a new KeePass entry with a locally generated password (or --password for externally-issued secrets; returns grantId)",
         usage:
-          "bb latch create --title <title> --username <user> [--url <url>] [--length <n>] [--no-symbols] [--no-numbers] [--no-uppercase] [--no-lowercase] [--reason <text>] [--json]",
+          "bb latch create --title <title> --username <user> [--url <url>] [--tag <tag>]... [--length <n>] [--no-symbols] [--no-numbers] [--no-uppercase] [--no-lowercase] [--password <secret>] [--reason <text>] [--json]",
       },
       {
         name: "exec",
@@ -906,7 +936,7 @@ export default async function plugin(bb: BbPluginApi) {
             exitCode: 0,
             stdout: json
               ? JSON.stringify(grant)
-              : `Approved: ${grant.title}\nGrant ID: ${grant.grantId}\nUsername: ${grant.username}${grant.url ? `\nURL: ${grant.url}` : ""}\nUse with: bb latch exec --grant ${grant.grantId} -- <command>`,
+              : `Approved: ${grant.title}\nGrant ID: ${grant.grantId}\nUsername: ${grant.username}${grant.url ? `\nURL: ${grant.url}` : ""}${grant.tags.length ? `\nTags: ${grant.tags.join(", ")}` : ""}\nUse with: bb latch exec --grant ${grant.grantId} -- <command>`,
           };
         } catch (err) {
           return {
@@ -927,6 +957,9 @@ export default async function plugin(bb: BbPluginApi) {
         let title = "";
         let username = "";
         let url = "";
+        const rawTags: string[] = [];
+        let suppliedPassword: string | null = null;
+        let hasGenerationFlag = false;
         let reason: string | undefined;
         let length = 24;
         let uppercase = true;
@@ -938,7 +971,15 @@ export default async function plugin(bb: BbPluginApi) {
         for (let i = 0; i < rest.length; i++) {
           const arg = rest[i];
           if (arg === "--json") json = true;
-          else if (arg === "--title" || arg === "--username" || arg === "--url" || arg === "--reason" || arg === "--length") {
+          else if (
+            arg === "--title" ||
+            arg === "--username" ||
+            arg === "--url" ||
+            arg === "--tag" ||
+            arg === "--password" ||
+            arg === "--reason" ||
+            arg === "--length"
+          ) {
             if (i + 1 >= rest.length) {
               return { exitCode: 1, stderr: `Missing value for ${arg}.\n${usage}` };
             }
@@ -946,19 +987,30 @@ export default async function plugin(bb: BbPluginApi) {
             if (arg === "--title") title = val;
             else if (arg === "--username") username = val;
             else if (arg === "--url") url = val;
+            else if (arg === "--tag") rawTags.push(...val.split(/[;,:]/));
+            else if (arg === "--password") suppliedPassword = val;
             else if (arg === "--reason") reason = val;
             else if (arg === "--length") {
+              hasGenerationFlag = true;
               const parsedLen = parseStrictInt(val);
               if (parsedLen === null) {
                 return { exitCode: 1, stderr: `Invalid --length: ${val}` };
               }
               length = parsedLen;
             }
-          } else if (arg === "--no-symbols") symbols = false;
-          else if (arg === "--no-numbers") numbers = false;
-          else if (arg === "--no-uppercase") uppercase = false;
-          else if (arg === "--no-lowercase") lowercase = false;
-          else if (arg === "--help" || arg === "-h") {
+          } else if (arg === "--no-symbols") {
+            hasGenerationFlag = true;
+            symbols = false;
+          } else if (arg === "--no-numbers") {
+            hasGenerationFlag = true;
+            numbers = false;
+          } else if (arg === "--no-uppercase") {
+            hasGenerationFlag = true;
+            uppercase = false;
+          } else if (arg === "--no-lowercase") {
+            hasGenerationFlag = true;
+            lowercase = false;
+          } else if (arg === "--help" || arg === "-h") {
             return { exitCode: 0, stdout: usage };
           } else {
             return { exitCode: 1, stderr: `Unknown option: ${arg}\n${usage}` };
@@ -967,6 +1019,31 @@ export default async function plugin(bb: BbPluginApi) {
 
         if (!title.trim()) {
           return { exitCode: 1, stderr: `Missing --title.\n${usage}` };
+        }
+        if (suppliedPassword !== null) {
+          if (suppliedPassword.length === 0) {
+            return { exitCode: 1, stderr: "--password must not be empty." };
+          }
+          if (suppliedPassword.length > 4096) {
+            return {
+              exitCode: 1,
+              stderr: "--password exceeds maximum length of 4096 characters.",
+            };
+          }
+          if (hasGenerationFlag) {
+            return {
+              exitCode: 1,
+              stderr:
+                "Cannot combine --password with password-generation flags (--length, --no-*).",
+            };
+          }
+        }
+        const parsedTags = tagsSchema.safeParse(normalizeTags(rawTags));
+        if (!parsedTags.success) {
+          return {
+            exitCode: 1,
+            stderr: `Invalid --tag: ${parsedTags.error.issues[0]?.message}`,
+          };
         }
         const constraints = createConstraintsSchema.safeParse({
           length,
@@ -1006,15 +1083,18 @@ export default async function plugin(bb: BbPluginApi) {
               title: title.trim(),
               username,
               url,
+              tags: parsedTags.data,
+              hasSuppliedPassword: suppliedPassword !== null,
               constraints: constraints.data,
             },
+            suppliedPassword,
             signal: ctx.signal,
           });
           return {
             exitCode: 0,
             stdout: json
               ? JSON.stringify(grant)
-              : `Saved & Approved: ${grant.title}\nGrant ID: ${grant.grantId}\nUsername: ${grant.username}${grant.url ? `\nURL: ${grant.url}` : ""}\nUse with: bb latch exec --grant ${grant.grantId} -- <command>`,
+              : `Saved & Approved: ${grant.title}\nGrant ID: ${grant.grantId}\nUsername: ${grant.username}${grant.url ? `\nURL: ${grant.url}` : ""}${grant.tags.length ? `\nTags: ${grant.tags.join(", ")}` : ""}\nUse with: bb latch exec --grant ${grant.grantId} -- <command>`,
           };
         } catch (err) {
           return {
